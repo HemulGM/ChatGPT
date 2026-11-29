@@ -64,6 +64,7 @@ type
     TimerFPS: TTimer;
     GestureManager: TGestureManager;
     FDConnection: TFDConnection;
+    LayoutKeyboard: TLayout;
     procedure ButtonNewChatClick(Sender: TObject);
     procedure FormResize(Sender: TObject);
     procedure ButtonMenuClick(Sender: TObject);
@@ -107,10 +108,16 @@ type
     FUseFunctions: Boolean;
     FAutoExecFuncs: Boolean;
     FTimeout: Integer;
+    FSaveTimer: TTimer;
+    FRestoringChats: Boolean;
+    FHistoryWritesBlocked: Boolean;
+    FPluginsLoaded: Boolean;
+    FProtectedSecrets: string;
     procedure SetMode(const Value: TWindowMode);
     procedure UpdateMode;
     procedure SelectChat(const ChatId: string);
     procedure DeleteChat(const ChatId: string);
+    procedure ReleaseChatItem(Item: TListBoxItem);
     procedure FOnChatItemClick(Sender: TObject);
     {$HINTS OFF}
     procedure FOnChatItemTap(Sender: TObject; const Point: TPointF);
@@ -125,6 +132,8 @@ type
     procedure OpenSettings;
     procedure LoadSettings;
     procedure SaveSettings;
+    procedure ScheduleChatSave(Sender: TObject);
+    procedure SaveChangedChats(Sender: TObject);
     procedure SetToken(const Value: string);
     procedure SetTemperature(const Value: Single);
     function GetSettingsFileName: string;
@@ -189,15 +198,73 @@ implementation
 
 uses
   FMX.Text, System.Math, System.Rtti, FMX.Utils, FMX.DialogService,
-  System.Threading, System.Net.URLClient, System.IOUtils, ChatGPT.Settings,
-  ChatGPT.Overlay, FMX.Styles, HGM.FMX.Ani, HGM.FMX.Image, OpenAI.API,
-  ChatGPT.Manager,
+  System.Threading, System.Net.URLClient, System.NetEncoding, System.IOUtils,
+  ChatGPT.Settings, ChatGPT.Overlay, FMX.Styles, HGM.FMX.Ani, HGM.FMX.Image,
+  OpenAI.API, ChatGPT.Manager,
   {$IFDEF MSWINDOWS}
-  DarkModeApi.FMX, FMX.Platform.Win,
+  Winapi.Windows, DarkModeApi.FMX, FMX.Platform.Win,
   {$ENDIF}
   ChatGPT.About, ChatGPT.Functions, System.Math.Vectors;
 
 {$R *.fmx}
+
+{$IFDEF MSWINDOWS}
+type
+  TCredentialBlob = record
+    Size: DWORD;
+    Data: PByte;
+  end;
+
+  PCredentialBlob = ^TCredentialBlob;
+
+function ProtectData(Input: PCredentialBlob; Description: PWideChar; Entropy: PCredentialBlob; Reserved, Prompt: Pointer; Flags: DWORD; Output: PCredentialBlob): BOOL; stdcall; external 'crypt32.dll' name 'CryptProtectData';
+
+function UnprotectData(Input: PCredentialBlob; Description: Pointer; Entropy: PCredentialBlob; Reserved, Prompt: Pointer; Flags: DWORD; Output: PCredentialBlob): BOOL; stdcall; external 'crypt32.dll' name 'CryptUnprotectData';
+
+function TransformCredentials(const Data: TBytes; Protect: Boolean): TBytes;
+const
+  CryptProtectUiForbidden = 1;
+var
+  Input, Output: TCredentialBlob;
+  Succeeded: BOOL;
+begin
+  Input.Size := Length(Data);
+  Input.Data := Pointer(Data);
+  Output := Default(TCredentialBlob);
+  if Protect then
+    Succeeded := ProtectData(@Input, 'ChatGPT credentials', nil, nil, nil, CryptProtectUiForbidden, @Output)
+  else
+    Succeeded := UnprotectData(@Input, nil, nil, nil, nil, CryptProtectUiForbidden, @Output);
+  if not Succeeded then
+    RaiseLastOSError;
+  try
+    SetLength(Result, Output.Size);
+    if Output.Size > 0 then
+      Move(Output.Data^, Result[0], Output.Size);
+  finally
+    if Output.Data <> nil then
+      LocalFree(HLOCAL(Output.Data));
+  end;
+end;
+{$ENDIF}
+
+procedure WriteJsonAtomically(const FileName: string; Value: TJSONObject);
+begin
+  var Temporary := FileName + '.' + TGUID.NewGuid.ToString + '.tmp';
+  try
+    TFile.WriteAllText(Temporary, Value.ToJSON, TEncoding.UTF8);
+    {$IFDEF MSWINDOWS}
+    if not MoveFileEx(PChar(Temporary), PChar(FileName), MOVEFILE_REPLACE_EXISTING or MOVEFILE_WRITE_THROUGH) then
+      RaiseLastOSError;
+    {$ELSE}
+    if not RenameFile(Temporary, FileName) then
+      RaiseLastOSError;
+    {$ENDIF}
+  finally
+    if TFile.Exists(Temporary) then
+      TFile.Delete(Temporary);
+  end;
+end;
 
 { TFormMain }
 
@@ -341,6 +408,7 @@ begin
   ItemList.ApplyStyleLookup;
 
   Result := ItemList.ChatId;
+  ScheduleChatSave(Self);
 end;
 
 procedure TFormMain.CreateHandle;
@@ -369,9 +437,10 @@ begin
       if TListBoxItemChat(ListBoxChatList.ListItems[i]).ChatId = ChatId then
       begin
         DeletedIndex := i;
-        ListBoxChatList.ListItems[i].Release;
+        ReleaseChatItem(ListBoxChatList.ListItems[i]);
         Break;
       end;
+  ScheduleChatSave(Self);
   if ListBoxChatList.Count <= 0 then
     SelectChat(CreateChat)
   else
@@ -379,6 +448,18 @@ begin
     DeletedIndex := Max(0, Min(DeletedIndex - 1, ListBoxChatList.Count - 1));
     SelectChat((ListBoxChatList.ListItems[DeletedIndex] as TListBoxItemChat).ChatId);
   end;
+end;
+
+procedure TFormMain.ReleaseChatItem(Item: TListBoxItem);
+begin
+  if (Item.Root <> nil) and (Item.Root.Captured <> nil) and Item.IsChild(Item.Root.Captured.GetObject) then
+    Item.Root.Captured := nil;
+  Item.OnClick := nil;
+  Item.OnTap := nil;
+  Item.StylesData['edit.OnClick'] := TValue.From<TNotifyEvent>(nil);
+  Item.StylesData['delete.OnClick'] := TValue.From<TNotifyEvent>(nil);
+  Item.TagObject := nil;
+  Item.Release;
 end;
 
 procedure TFormMain.RenameChat(const ChatId, Text: string);
@@ -397,6 +478,8 @@ end;
 
 destructor TFormMain.Destroy;
 begin
+  if FSaveTimer <> nil then
+    FSaveTimer.Enabled := False;
   FGPTFuncList.Free;
   inherited;
 end;
@@ -474,6 +557,7 @@ end;
 
 procedure TFormMain.FOnNeedFuncList(Sender: TObject; out Items: TArray<IChatFunction>);
 begin
+  CreateGPTFunctions;
   Items := FGPTFuncList.ToArray;
 end;
 
@@ -521,61 +605,91 @@ begin
     var JSON := TJSONObject.ParseJSONValue(JsonText);
     if Assigned(JSON) then
     try
-      Token := JSON.GetValue('api_key', '');
-      Temperature := JSON.GetValue<Single>('temperature', 1);
-      FrequencyPenalty := JSON.GetValue<Single>('frequency_penalty', 0.0);
-      PresencePenalty := JSON.GetValue<Single>('presence_penalty', 0.0);
-      TopP := JSON.GetValue<Single>('top_p', 1);
-      Model := JSON.GetValue('model', '');
-      MaxTokens := JSON.GetValue<Integer>('max_tokens', 0);
-      MaxTokensQuery := JSON.GetValue<Integer>('max_tokens_query', 0);
-      FSelectedChatId := JSON.GetValue('selected_chat', '');
-      OpenAI.BaseUrl := JSON.GetValue('base_url', OpenAI.BaseUrl);
-      UseFunctions := JSON.GetValue<Boolean>('use_functions', False);
-      AutoExecFuncs := JSON.GetValue<Boolean>('auto_exec_funcs', False);
-      Manager.SendByEnter := JSON.GetValue<Boolean>('send_by_enter', True);
-
-      if JSON.GetValue('on_top', False) then
-        FormStyle := TFormStyle.StayOnTop
-      else
-        FormStyle := TFormStyle.Normal;
-
-      OpenAI.API.ProxySettings := TProxySettings.Create(
-        JSON.GetValue('proxy_host', ''),
-        JSON.GetValue<Integer>('proxy_port', 0),
-        JSON.GetValue('proxy_username', ''),
-        JSON.GetValue('proxy_password', ''));
-      TBitmap.Client.ProxySettings := OpenAI.API.ProxySettings;
-
-      var Headers: TNetHeaders;
-      var JHeaders: TJSONArray;
-      if JSON.TryGetValue<TJSONArray>('custom_headers', JHeaders) then
-        for var JHead in JHeaders do
-          if JHead is TJSONObject then
-          begin
-            var HName: string;
-            var HValue: string;
-            if JHead.TryGetValue('name', HName) and JHead.TryGetValue('value', HValue) then
-              Headers := Headers + [TNetHeader.Create(HName, HValue)];
-          end;
-
-      Width := Max(Trunc(Constraints.MinWidth), JSON.GetValue<Integer>('width', Width));
-      Height := Max(Trunc(Constraints.MinHeight), JSON.GetValue<Integer>('height', Height));
-      Left := JSON.GetValue<Integer>('left', Left);
-      Top := JSON.GetValue<Integer>('top', Top);
-
-      if JSON.GetValue('menubuttons', True) then
-      begin
-        LayoutMenuButtons.Height := 210;
-        ButtonMenuButonsSwitch.RotationAngle := 0;
-      end
-      else
-      begin
-        LayoutMenuButtons.Height := 17;
-        ButtonMenuButonsSwitch.RotationAngle := 180;
+      if not (JSON is TJSONObject) then
+        Exit;
+      var Secrets: TJSONObject := TJSONObject(JSON);
+      FProtectedSecrets := JSON.GetValue('protected_credentials', '');
+      {$IFDEF MSWINDOWS}
+      if not FProtectedSecrets.IsEmpty then
+      try
+        var Plain := TransformCredentials(TNetEncoding.Base64.DecodeStringToBytes(FProtectedSecrets), False);
+        var Parsed := TJSONObject.ParseJSONValue(TEncoding.UTF8.GetString(Plain));
+        if Parsed is TJSONObject then
+          Secrets := TJSONObject(Parsed)
+        else
+          Parsed.Free;
+      except
+        on E: Exception do
+          ShowMessage('The saved credentials could not be opened. Enter them again in Settings.');
       end;
+      {$ENDIF}
+      try
+        Token := Secrets.GetValue('api_key', '');
+        Organization := JSON.GetValue('organization', '');
+        Timeout := JSON.GetValue<Integer>('timeout', DEFAULT_TIMEOUT);
+        Temperature := JSON.GetValue<Single>('temperature', 1);
+        FrequencyPenalty := JSON.GetValue<Single>('frequency_penalty', 0.0);
+        PresencePenalty := JSON.GetValue<Single>('presence_penalty', 0.0);
+        TopP := JSON.GetValue<Single>('top_p', 1);
+        Model := JSON.GetValue('model', '');
+        MaxTokens := JSON.GetValue<Integer>('max_tokens', 0);
+        MaxTokensQuery := JSON.GetValue<Integer>('max_tokens_query', 0);
+        FSelectedChatId := JSON.GetValue('selected_chat', '');
+        OpenAI.BaseUrl := JSON.GetValue('base_url', OpenAI.BaseUrl);
+        UseFunctions := JSON.GetValue<Boolean>('use_functions', False);
+        AutoExecFuncs := JSON.GetValue<Boolean>('auto_exec_funcs', False);
+        Manager.SendByEnter := JSON.GetValue<Boolean>('send_by_enter', True);
 
-      OpenAI.API.CustomHeaders := Headers;
+        if JSON.GetValue('on_top', False) then
+          FormStyle := TFormStyle.StayOnTop
+        else
+          FormStyle := TFormStyle.Normal;
+
+        OpenAI.API.ProxySettings := TProxySettings.Create(
+          JSON.GetValue('proxy_host', ''),
+          JSON.GetValue<Integer>('proxy_port', 0),
+          JSON.GetValue('proxy_username', ''),
+          Secrets.GetValue('proxy_password', ''));
+        FMX.Graphics.TBitmap.Client.ProxySettings := OpenAI.API.ProxySettings;
+
+        var Headers: TNetHeaders;
+        var JHeaders: TJSONArray;
+        if Secrets.TryGetValue<TJSONArray>('custom_headers', JHeaders) then
+          for var JHead in JHeaders do
+            if JHead is TJSONObject then
+            begin
+              var HName: string;
+              var HValue: string;
+              if JHead.TryGetValue('name', HName) and JHead.TryGetValue('value', HValue) then
+                Headers := Headers + [TNetHeader.Create(HName, HValue)];
+            end;
+
+        Width := Max(Trunc(Constraints.MinWidth), JSON.GetValue<Integer>('width', Width));
+        Height := Max(Trunc(Constraints.MinHeight), JSON.GetValue<Integer>('height', Height));
+        Left := JSON.GetValue<Integer>('left', Left);
+        Top := JSON.GetValue<Integer>('top', Top);
+
+        if JSON.GetValue('menubuttons', True) then
+        begin
+          LayoutMenuButtons.Height := 210;
+          ButtonMenuButonsSwitch.RotationAngle := 0;
+        end
+        else
+        begin
+          LayoutMenuButtons.Height := 17;
+          ButtonMenuButonsSwitch.RotationAngle := 180;
+        end;
+
+        OpenAI.API.CustomHeaders := Headers;
+        if UseFunctions then
+          CreateGPTFunctions;
+        if (Secrets = JSON) and ((JSON.GetValue<TJSONValue>('api_key', nil) <> nil) or
+          (JSON.GetValue<TJSONValue>('proxy_password', nil) <> nil) or (JSON.GetValue<TJSONValue>('custom_headers', nil) <> nil)) then
+          SaveSettings;
+      finally
+        if Secrets <> JSON then
+          Secrets.Free;
+      end;
     finally
       JSON.Free;
     end;
@@ -588,113 +702,160 @@ end;
 procedure TFormMain.SaveSettings;
 begin
   var JSON := TJSONObject.Create;
+  var Secrets := TJSONObject.Create;
   try
-    JSON.AddPair('api_key', Token);
-    JSON.AddPair('temperature', TJSONNumber.Create(Temperature));
-    JSON.AddPair('selected_chat', FSelectedChatId);
+    try
+      Secrets.AddPair('api_key', Token);
+      JSON.AddPair('timeout', Timeout);
+      JSON.AddPair('organization', Organization);
+      JSON.AddPair('temperature', TJSONNumber.Create(Temperature));
+      JSON.AddPair('selected_chat', FSelectedChatId);
 
-    JSON.AddPair('frequency_penalty', TJSONNumber.Create(FrequencyPenalty));
-    JSON.AddPair('presence_penalty', TJSONNumber.Create(PresencePenalty));
-    JSON.AddPair('top_p', TJSONNumber.Create(TopP));
-    JSON.AddPair('max_tokens', TJSONNumber.Create(MaxTokens));
-    JSON.AddPair('max_tokens_query', TJSONNumber.Create(MaxTokensQuery));
-    JSON.AddPair('model', Model);
+      JSON.AddPair('frequency_penalty', TJSONNumber.Create(FrequencyPenalty));
+      JSON.AddPair('presence_penalty', TJSONNumber.Create(PresencePenalty));
+      JSON.AddPair('top_p', TJSONNumber.Create(TopP));
+      JSON.AddPair('max_tokens', TJSONNumber.Create(MaxTokens));
+      JSON.AddPair('max_tokens_query', TJSONNumber.Create(MaxTokensQuery));
+      JSON.AddPair('model', Model);
 
-    JSON.AddPair('on_top', FormStyle = TFormStyle.StayOnTop);
-    JSON.AddPair('use_functions', UseFunctions);
-    JSON.AddPair('auto_exec_funcs', AutoExecFuncs);
-    JSON.AddPair('send_by_enter', Manager.SendByEnter);
+      JSON.AddPair('on_top', FormStyle = TFormStyle.StayOnTop);
+      JSON.AddPair('use_functions', UseFunctions);
+      JSON.AddPair('auto_exec_funcs', AutoExecFuncs);
+      JSON.AddPair('send_by_enter', Manager.SendByEnter);
 
-    JSON.AddPair('proxy_host', OpenAI.API.ProxySettings.Host);
-    JSON.AddPair('proxy_port', OpenAI.API.ProxySettings.Port);
-    JSON.AddPair('proxy_username', OpenAI.API.ProxySettings.UserName);
-    JSON.AddPair('proxy_password', OpenAI.API.ProxySettings.Password);
+      JSON.AddPair('proxy_host', OpenAI.API.ProxySettings.Host);
+      JSON.AddPair('proxy_port', OpenAI.API.ProxySettings.Port);
+      JSON.AddPair('proxy_username', OpenAI.API.ProxySettings.UserName);
+      Secrets.AddPair('proxy_password', OpenAI.API.ProxySettings.Password);
 
-    JSON.AddPair('base_url', OpenAI.BaseUrl);
+      JSON.AddPair('base_url', OpenAI.BaseUrl);
 
-    JSON.AddPair('width', Width);
-    JSON.AddPair('height', Height);
-    JSON.AddPair('left', Left);
-    JSON.AddPair('top', Top);
+      JSON.AddPair('width', Width);
+      JSON.AddPair('height', Height);
+      JSON.AddPair('left', Left);
+      JSON.AddPair('top', Top);
 
-    JSON.AddPair('menubuttons', LayoutMenuButtons.Height >= 210);
+      JSON.AddPair('menubuttons', LayoutMenuButtons.Height >= 210);
 
-    if Length(OpenAI.API.CustomHeaders) > 0 then
-    begin
-      var JHeaders := TJSONArray.Create;
-      JSON.AddPair('custom_headers', JHeaders);
-      for var Header in OpenAI.API.CustomHeaders do
+      if Length(OpenAI.API.CustomHeaders) > 0 then
       begin
-        var JHead := TJSONObject.Create;
-        JHead.AddPair('name', Header.Name);
-        JHead.AddPair('value', Header.Value);
-        JHeaders.Add(JHead);
+        var JHeaders := TJSONArray.Create;
+        Secrets.AddPair('custom_headers', JHeaders);
+        for var Header in OpenAI.API.CustomHeaders do
+        begin
+          var JHead := TJSONObject.Create;
+          JHead.AddPair('name', Header.Name);
+          JHead.AddPair('value', Header.Value);
+          JHeaders.Add(JHead);
+        end;
       end;
-    end;
 
-    TFile.WriteAllText(GetSettingsFileName, JSON.ToJSON, TEncoding.UTF8);
-  except
-    //
+      {$IFDEF MSWINDOWS}
+      var ProtectedValue := FProtectedSecrets;
+      if (not Token.IsEmpty) or (not OpenAI.API.ProxySettings.Password.IsEmpty) or
+        (Length(OpenAI.API.CustomHeaders) > 0) or ProtectedValue.IsEmpty then
+        ProtectedValue := TNetEncoding.Base64.EncodeBytesToString(
+          TransformCredentials(TEncoding.UTF8.GetBytes(Secrets.ToJSON), True));
+      JSON.AddPair('protected_credentials', ProtectedValue);
+      {$ENDIF}
+      WriteJsonAtomically(GetSettingsFileName, JSON);
+    except
+      on E: Exception do
+        ShowMessage('Unable to save settings: ' + E.Message);
+    end;
+  finally
+    Secrets.Free;
+    JSON.Free;
   end;
-  JSON.Free;
 end;
 
 procedure TFormMain.LoadChats;
 begin
+  FRestoringChats := True;
   try
-    if not TFile.Exists(GetChatsFileName) then
-      Exit;
-    var JsonText: string := '';
     try
-      JsonText := TFile.ReadAllText(GetChatsFileName, TEncoding.UTF8);
-    except
-      Exit;
-    end;
-    if JsonText.IsEmpty then
-      Exit;
-    var JSON := TJSONObject.ParseJSONValue(JsonText);
-    if Assigned(JSON) then
-    try
-      var JSONChats: TJSONArray;
-      if JSON.TryGetValue('items', JSONChats) then
+      if TFile.Exists(GetChatsFileName) then
       begin
-        for var JChat in JSONChats do
-          if JChat is TJSONObject then
-            CreateChat(TJSONObject(JChat));
+        var JSON := TJSONObject.ParseJSONValue(TFile.ReadAllText(GetChatsFileName, TEncoding.UTF8));
+        try
+          var Chats: TJSONArray;
+          if not (JSON is TJSONObject) or not JSON.TryGetValue<TJSONArray>('items', Chats) then
+            raise EConvertError.Create('Invalid chat history file.');
+          for var Chat in Chats do
+          begin
+            if not (Chat is TJSONObject) then
+              raise EConvertError.Create('Invalid chat entry.');
+            CreateChat(TJSONObject(Chat));
+          end;
+          SelectChat(FSelectedChatId);
+        finally
+          JSON.Free;
+        end;
       end;
-      SelectChat(FSelectedChatId);
-    finally
-      JSON.Free;
+    except
+      on E: Exception do
+      begin
+        FHistoryWritesBlocked := True;
+        Clear;
+        ShowMessage('Chat history could not be read. The original file has been kept: ' + E.Message);
+      end;
+    end;
+    if LayoutChatsBox.ControlsCount <= 0 then
+    begin
+      if ListBoxChatList.Count > 0 then
+        SelectChat((ListBoxChatList.ListItems[0] as TListBoxItemChat).ChatId)
+      else
+        SelectChat(CreateChat);
     end;
   finally
-    if LayoutChatsBox.ControlsCount <= 0 then
-      SelectChat(CreateChat)
-    else if (ListBoxChatList.Count > 0) and (ListBoxChatList.Selected = nil) then
-      SelectChat((ListBoxChatList.ListItems[0] as TListBoxItemChat).ChatId);
+    FRestoringChats := False;
   end;
+end;
+
+procedure TFormMain.ScheduleChatSave(Sender: TObject);
+begin
+  if (FSaveTimer = nil) or FRestoringChats or FHistoryWritesBlocked then
+    Exit;
+  if not FSaveTimer.Enabled then
+    FSaveTimer.Enabled := True;
+end;
+
+procedure TFormMain.SaveChangedChats(Sender: TObject);
+begin
+  FSaveTimer.Enabled := False;
+  SaveChats;
 end;
 
 procedure TFormMain.SaveChats;
 begin
+  if FRestoringChats or FHistoryWritesBlocked then
+    Exit;
+
   var JSON := TJSONObject.Create;
   try
-    var JSONChats := TJSONArray.Create;
-    JSON.AddPair('items', JSONChats);
-    for var i := 0 to ListBoxChatList.Count - 1 do
-      if ListBoxChatList.ListItems[i] is TListBoxItemChat then
-      begin
-        var Frame := GetChatFrame(TListBoxItemChat(ListBoxChatList.ListItems[i]).ChatId);
-        if Assigned(Frame) then
-          JSONChats.Add(Frame.SaveAsJson)
-        else
-          JSONChats.Add(TListBoxItemChat(ListBoxChatList.ListItems[i]).JSON.Clone as TJSONObject);
-      end;
-    TFile.WriteAllText(GetChatsFileName, JSON.ToJSON, TEncoding.UTF8);
-  except
-    on E: Exception do
-      ShowMessage(E.Message);
+    try
+      var Chats := TJSONArray.Create;
+      JSON.AddPair('items', Chats);
+      for var Index := 0 to ListBoxChatList.Count - 1 do
+        if ListBoxChatList.ListItems[Index] is TListBoxItemChat then
+        begin
+          var Item := TListBoxItemChat(ListBoxChatList.ListItems[Index]);
+          var Frame := GetChatFrame(Item.ChatId);
+          if Frame <> nil then
+            Chats.AddElement(Frame.SaveAsJson)
+          else if Item.JSON <> nil then
+            Chats.AddElement(Item.JSON.Clone as TJSONObject)
+          else
+            Chats.AddElement(TJSONObject.Create.AddPair('chat_id', Item.ChatId).AddPair('title', Item.Text));
+        end;
+      WriteJsonAtomically(GetChatsFileName, JSON);
+    except
+      on E: Exception do
+        ShowMessage('Unable to save chats: ' + E.Message);
+    end;
+  finally
+    JSON.Free;
   end;
-  JSON.Free;
 end;
 
 function TFormMain.GetChatFrame(const ChatId: string): TFrameChat;
@@ -745,7 +906,7 @@ begin
     SelFrame.OnNeedFuncList := FOnNeedFuncList;
     SelFrame.OnTitleChanged := FOnChatTitleChanged;
     if Assigned(ItemList.JSON) then
-      SelFrame.LoadFromJson(ItemList.JSON)
+      SelFrame.LoadFromJson(ItemList.JSON, True)
     else
     begin
       SelFrame.ChatId := ItemList.ChatId;
@@ -761,9 +922,11 @@ begin
       SelFrame.AutoExecFuncs := AutoExecFuncs;
     end;
     SelFrame.MenuItem := ItemList;
+    SelFrame.OnChanged := ScheduleChatSave;
     SelFrame.Visible := True;
   end;
   SelFrame.Init;
+  ScheduleChatSave(Self);
 end;
 
 procedure TFormMain.FOnChatTitleChanged(Sender: TObject);
@@ -783,8 +946,15 @@ end;
 
 procedure TFormMain.CreateGPTFunctions;
 begin
-  // FGPTFuncList.Add(TChatFunctionWeather.Create);
-  FGPTFuncList.AddRange(LoadExternalFunctions);
+  if FPluginsLoaded then
+    Exit;
+  FPluginsLoaded := True;
+  try
+    FGPTFuncList.AddRange(LoadExternalFunctions(TPath.Combine(Manager.AppFolder, 'plugins.txt')));
+  except
+    on E: Exception do
+      ShowMessage('Unable to read the plugin allowlist: ' + E.Message);
+  end;
 end;
 
 constructor TFormMain.Create(AOwner: TComponent);
@@ -828,23 +998,27 @@ begin
   Manager.OverlayContainer := LayoutOverlay;
   Manager.GPTFuncList := FGPTFuncList;
 
-  CreateGPTFunctions;
   Defaults;
   Clear;
+  FSaveTimer := TTimer.Create(Self);
+  FSaveTimer.Enabled := False;
+  FSaveTimer.Interval := 750;
+  FSaveTimer.OnTimer := SaveChangedChats;
   UpdateMode;
 end;
 
 procedure TFormMain.Clear;
 begin
   HideClearConfirm;
-  ListBoxChatList.Clear;
   LayoutChatsBox.BeginUpdate;
   try
     while LayoutChatsBox.ControlsCount > 0 do
-      LayoutChatsBox.Controls[0].Free;
+      LayoutChatsBox.Controls[0].Release;
   finally
     LayoutChatsBox.EndUpdate;
   end;
+  while ListBoxChatList.Count > 0 do
+    ReleaseChatItem(ListBoxChatList.ListItems[0]);
 end;
 
 procedure TFormMain.FormCloseQuery(Sender: TObject; var CanClose: Boolean);
@@ -916,13 +1090,15 @@ begin
       Frame.SwitchAutoExecFuncs.IsChecked := AutoExecFuncs;
       Frame.SwitchSendEnter.IsChecked := Manager.SendByEnter;
       for var Head in OpenAI.API.CustomHeaders do
-        Frame.MemoCustomHeaders.Lines.AddPair(Head.Name, Head.Value);
+        Frame.MemoCustomHeaders.Lines.Add(Head.Name + ': ' + Head.Value);
+      Frame.ConfigureModelLookup(OpenAI);
     end,
     procedure(Frame: TFrameSettings; Success: Boolean)
     begin
       if not Success then
         Exit;
-      Token := Frame.EditToken.Text;
+      FProtectedSecrets := '';
+      Token := Frame.EditToken.Text.Trim;
       Organization := Frame.EditOrg.Text;
       Temperature := Frame.TrackBarTemp.Value / 10;
       PresencePenalty := Frame.TrackBarPP.Value / 10;
@@ -941,25 +1117,23 @@ begin
         StrToIntDef(Frame.EditProxyPort.Text, 0),
         Frame.EditProxyUsername.Text,
         Frame.EditProxyPassword.Text);
-      TBitmap.Client.ProxySettings := OpenAI.API.ProxySettings;
+      FMX.Graphics.TBitmap.Client.ProxySettings := OpenAI.API.ProxySettings;
       OpenAI.BaseUrl := Frame.EditBaseUrl.Text;
       UseFunctions := Frame.SwitchUseFunctions.IsChecked;
+      if UseFunctions then
+        CreateGPTFunctions;
       AutoExecFuncs := Frame.SwitchAutoExecFuncs.IsChecked;
       Manager.SendByEnter := Frame.SwitchSendEnter.IsChecked;
 
       var FHeaders: TNetHeaders;
-      try
-        for var Line in Frame.MemoCustomHeaders.Lines do
-        begin
-          var Pair := Line.Split([':']);
-          if Length(Pair) = 2 then
-          begin
-            SetLength(FHeaders, Length(FHeaders) + 1);
-            FHeaders[High(FHeaders)] := TNetHeader.Create(Pair[0], Pair[1]);
-          end;
-        end;
-      except
-        //
+      for var Line in Frame.MemoCustomHeaders.Lines do
+      begin
+        var Delimiter := Line.IndexOf(':');
+        if Delimiter <= 0 then
+          Continue;
+        var HeaderName := Line.Substring(0, Delimiter).Trim;
+        if not HeaderName.IsEmpty then
+          FHeaders := FHeaders + [TNetHeader.Create(HeaderName, Line.Substring(Delimiter + 1).Trim)];
       end;
       OpenAI.API.CustomHeaders := FHeaders;
 
@@ -989,18 +1163,18 @@ end;
 
 procedure TFormMain.FormVirtualKeyboardHidden(Sender: TObject; KeyboardVisible: Boolean; const Bounds: TRect);
 begin
-  TAnimator.AnimateFloat(Self, 'Padding.Bottom', 0);
-  TAnimator.AnimateFloat(LayoutOverlay, 'Margins.Bottom', 0);
-  // Padding.Bottom := 0;
-  // LayoutOverlay.Margins.Bottom := 0;
+  //TAnimator.AnimateFloat(Self, 'LayoutKeyboard.Height', 0);
+  //TAnimator.AnimateFloat(LayoutOverlay, 'Margins.Bottom', 0);
+  LayoutKeyboard.Height := 0;
+  LayoutOverlay.Margins.Bottom := 0;
 end;
 
 procedure TFormMain.FormVirtualKeyboardShown(Sender: TObject; KeyboardVisible: Boolean; const Bounds: TRect);
 begin
-  TAnimator.AnimateFloat(Self, 'Padding.Bottom', Bounds.Height);
-  TAnimator.AnimateFloat(LayoutOverlay, 'Margins.Bottom', Bounds.Height);
-  // LayoutOverlay.Margins.Bottom := Bounds.Height;
-  // Padding.Bottom := Bounds.Height;
+  //TAnimator.AnimateFloat(Self, 'LayoutKeyboard.Height', Bounds.Height);
+  //TAnimator.AnimateFloat(LayoutOverlay, 'Margins.Bottom', Bounds.Height);
+  LayoutOverlay.Margins.Bottom := Bounds.Height;
+  LayoutKeyboard.Height := Bounds.Height;
 end;
 
 procedure TFormMain.UpdateMode;

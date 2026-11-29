@@ -8,8 +8,6 @@ uses
 
 type
   TChatFunctionWeather = class(TInterfacedObject, IChatFunctionExternal)
-    const
-      OWM_APPID = '36994c7b370d2e4c0753e34696105d7c'; //I do not mind)
   protected
     function GetDescription: WideString;
     function GetName: WideString;
@@ -46,10 +44,12 @@ begin
   if (not Assigned(JSON)) or Location.IsEmpty then
     Exit;
 
-  // Generate response
+  var ApiKey := GetEnvironmentVariable('OPENWEATHER_API_KEY');
+  if ApiKey.IsEmpty then
+    Exit('{"error":"Set OPENWEATHER_API_KEY to use the weather function."}');
   JSON := TJSONObject.Create;
   try
-    var OWM := TOWMAPI.Create(nil, OWM_APPID);
+    var OWM := TOWMAPI.Create(nil, ApiKey);
     try
       var OWMCurrent: TOWMCurrent;
       var Units: TOWMUnit;

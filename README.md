@@ -43,13 +43,28 @@
 
 ## Dependencies
 
-❗ Build requires Delphi 11.3+
+❗ Build requires Delphi 12 or newer
 
 Skia - https://github.com/skia4delphi/skia4delphi
 
 SVGImageList - https://github.com/EtheaDev/SVGIconImageList
 
-And some submodules
+Markdown4D is included as a Git submodule and renders chat messages in FMX.
+
+### Local settings and plugins
+
+On Windows, saved API credentials, the proxy password and custom HTTP headers are
+protected with DPAPI for the current Windows account. Other platforms keep these
+values in memory for the session. Existing plaintext credential fields are
+removed when settings are saved.
+
+To enable external functions, create a UTF-8 `plugins.txt` next to
+`settings.json` in the application data folder. Put one trusted library's
+absolute path on each line, then restart the app and enable functions in the
+chat settings. The weather plugin reads its key from `OPENWEATHER_API_KEY`.
+Automatic execution is limited to the weather function. Imported chats keep the
+receiving chat's execution settings.
+
 
 <hr>
 <p align="center">

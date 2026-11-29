@@ -38,6 +38,22 @@ object FrameMessage: TFrameMessage
         Size.Height = 459.000000000000000000
         Size.PlatformDefault = False
         TabOrder = 2
+        object LayoutMarkdown: TLayout
+          Align = Top
+          Size.Width = 50.000000000000000000
+          Size.Height = 50.000000000000000000
+          Size.PlatformDefault = False
+          Visible = False
+          TabOrder = 2
+        end
+        object LayoutSvgPreviews: TLayout
+          Align = Bottom
+          Size.Width = 50.000000000000000000
+          Size.Height = 50.000000000000000000
+          Size.PlatformDefault = False
+          Visible = False
+          TabOrder = 3
+        end
         object FlowLayoutImages: TFlowLayout
           Align = Top
           Size.Width = 507.000000000000000000

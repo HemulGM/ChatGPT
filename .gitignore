@@ -80,3 +80,5 @@ MY_TOKEN.txt
 /MacOS/ChatGPT_MacOSi64.zip
 /iOSDevice64/*
 /Keys/*
+*.delphilsp.json
+*.dsv

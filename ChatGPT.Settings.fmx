@@ -252,32 +252,76 @@ inherited FrameSettings: TFrameSettings
         TextSettings.Font.Family = 'Roboto'
         TextSettings.Font.Size = 14.000000000000000000
         TextSettings.FontColor = xB4FFFFFF
-        Text = 'Model (default: gpt-3.5-turbo)'
+        Text = 'Model'
         TabOrder = 20
         TabStop = False
       end
-      object ComboEditModel: TComboEdit
-        Touch.InteractiveGestures = [LongTap, DoubleTap]
+      object LayoutModel: TLayout
         Align = Top
-        StyleLookup = 'combo_style'
-        TabOrder = 21
-        DropDownKind = Custom
-        ItemHeight = 36.000000000000000000
-        Items.Strings = (
-          'gpt-3.5-turbo'
-          'gpt-3.5-turbo-0613'
-          'gpt-3.5-turbo-16k'
-          'gpt-4'
-          'gpt-4-turbo'
-          'gpt-4-0613'
-          'gpt-4-32k')
-        ItemIndex = 0
-        Text = 'gpt-3.5-turbo'
         Position.Y = 897.000000000000000000
         Size.Width = 404.000000000000000000
         Size.Height = 33.000000000000000000
         Size.PlatformDefault = False
-        OnMouseWheel = ComboEditModelMouseWheel
+        TabOrder = 21
+        object ButtonRefreshModels: TButton
+          Align = Right
+          Enabled = False
+          Hint = 'Refresh available models'
+          Margins.Left = 6.000000000000000000
+          ParentShowHint = False
+          ShowHint = True
+          Size.Width = 36.000000000000000000
+          Size.Height = 33.000000000000000000
+          Size.PlatformDefault = False
+          StyleLookup = 'buttonstyle_menu'
+          TabOrder = 1
+          OnClick = RefreshModelList
+          object PathRefreshModels: TPath
+            Align = Center
+            Data.Path = {
+              39000000000000000000804000002041020000000000804016F6D54002000000
+              16F6D5400000804002000000000020410000804002000000F46C3C4100008040
+              02000000A1F855417DB39840020000008A8E67410000C0400100000000004841
+              0000C04002000000189543410000C0400200000000004041DC29C74002000000
+              000040410000D040020000000000404124D6D84002000000189543410000E040
+              02000000000048410000E04001000000000078410000E04002000000E86A7C41
+              0000E040020000000000804124D6D84002000000000080410000D04001000000
+              00008041000060400200000000008041B9534E4002000000E86A7C4100004040
+              0200000000007841000040400200000018957341000040400200000000007041
+              B9534E400200000000007041000060400100000000007041213CA34002000000
+              ACAD5B41F58473400200000079583F4100004040020000000000204100004040
+              02000000CF49C440000040400200000000004040CF49C4400200000000004040
+              00002041020000000000404023DB5D4102000000CF49C4400000884102000000
+              00002041000088410200000023DB5D4100008841020000000000884123DB5D41
+              0200000000008841000020410200000000008841091B1D4102000000DEF18741
+              363C1A410200000039D68741A4641741020000006BAB8741D9FC124102000000
+              7DBF854116B00F4102000000788B8341E605104102000000A8578141B65B1041
+              020000004E627F41873314410200000052B87F415C9B184102000000D5E77F41
+              A20B1B410200000000008041C9821D4102000000000080410000204102000000
+              00008041EA04554102000000EA04554100008041020000000000204100008041
+              0200000016F6D540000080410200000000008040EA0455410200000000008040
+              00002041030000000000804000002041}
+            Fill.Color = xFFACACBE
+            HitTest = False
+            Size.Width = 16.000000000000000000
+            Size.Height = 16.000000000000000000
+            Size.PlatformDefault = False
+            Stroke.Kind = None
+            WrapMode = Fit
+          end
+        end
+        object ComboEditModel: TComboEdit
+          Touch.InteractiveGestures = [LongTap, DoubleTap]
+          Align = Client
+          StyleLookup = 'combo_style'
+          TabOrder = 0
+          DropDownKind = Custom
+          ItemHeight = 36.000000000000000000
+          Size.Width = 362.000000000000000000
+          Size.Height = 33.000000000000000000
+          Size.PlatformDefault = False
+          OnMouseWheel = ComboEditModelMouseWheel
+        end
       end
       object Label9: TLabel
         Align = Top
@@ -1653,5 +1697,10 @@ inherited FrameSettings: TFrameSettings
         OnClick = ButtonOkClick
       end
     end
+  end
+  object TimerModelRefresh: TTimer
+    Enabled = False
+    Interval = 650
+    OnTimer = RefreshModelList
   end
 end

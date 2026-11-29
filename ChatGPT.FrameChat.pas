@@ -15,7 +15,8 @@ uses
   FMX.Edit, FMX.ImgList, OpenAI.Chat, System.Generics.Collections, OpenAI.Audio,
   OpenAI.Utils.ChatHistory, OpenAI.Images, ChatGPT.ChatSettings, System.JSON,
   FMX.Effects, FMX.ListBox, System.Skia, FMX.Skia, ChatGPT.SoundRecorder,
-  FMX.InertialMovement, System.RTLConsts, OpenAI.Chat.Functions;
+  FMX.InertialMovement, System.RTLConsts, OpenAI.Chat.Functions,
+  ChatGPT.Attachments;
 
 type
   TButton = class(FMX.StdCtrls.TButton)
@@ -51,6 +52,21 @@ type
     property ViewPos: Single read FViewPos write SetViewPos;
   end;
 
+  TChatLifetime = class(TInterfacedObject)
+    Active: Boolean;
+  end;
+
+  IChatStreamText = interface
+    procedure Append(const Delta: string);
+    function Take: string;
+  end;
+
+  TPendingChatCall = record
+    Call: TChatToolCallBuild;
+    ResultText: string;
+    Resolved: Boolean;
+  end;
+
   TFrameChat = class(TFrame)
     VertScrollBoxChat: TVertScrollBox;
     LayoutSend: TLayout;
@@ -61,6 +77,7 @@ type
     LayoutSendControls: TLayout;
     LayoutTyping: TLayout;
     TimerTyping: TTimer;
+    TimerStream: TTimer;
     LayoutTypingContent: TLayout;
     Layout3: TLayout;
     RectangleBot: TRectangle;
@@ -133,10 +150,20 @@ type
     Rectangle2: TRectangle;
     Label3: TLabel;
     LayoutAttachments: TLayout;
+    LayoutAttachmentActions: TLayout;
+    LayoutPrompt: TLayout;
+    ListBoxAttachments: TListBox;
+    ButtonRemoveAttachment: TButton;
+    ButtonAttachFiles: TButton;
+    PathAttachFiles: TPath;
+    OpenDialogAttachments: TOpenDialog;
+    procedure ButtonAttachFilesClick(Sender: TObject);
+    procedure ButtonRemoveAttachmentClick(Sender: TObject);
     procedure LayoutSendResize(Sender: TObject);
     procedure MemoQueryChange(Sender: TObject);
     procedure ButtonSendClick(Sender: TObject);
     procedure TimerTypingTimer(Sender: TObject);
+    procedure TimerStreamTimer(Sender: TObject);
     procedure LayoutTypingResize(Sender: TObject);
     procedure MemoQueryKeyDown(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
     procedure LayoutWelcomeResize(Sender: TObject);
@@ -162,11 +189,25 @@ type
   private
     FAPI: IOpenAI;
     FChatId: string;
-    FPool: TThreadPool;
+    FLifetime: IInterface;
+    FLifetimeState: TChatLifetime;
+    FCancelRequest: TProc;
+    FStreamText: IChatStreamText;
+    FStreamMessage: TFrameMessage;
+    FStreamFollowPosition: Single;
+    FPendingCalls: TArray<TPendingChatCall>;
+    FPendingReply: string;
+    FExecutingCallId: string;
+    FAutomaticToolUsed: Boolean;
+    FOnChanged: TNotifyEvent;
+    FLoading: Boolean;
+    FUpdatingComposer: Boolean;
     FTitle: string;
     FMode: TWindowMode;
     FIsTyping: Boolean;
     FBuffer: TChatHistory;
+    FDraftAttachments: TChatAttachments;
+    FMessageAttachments: TDictionary<string, TChatAttachments>;
     FIsImageMode: Boolean;
     FTemperature: Single;
     FLastRequest: TProc;
@@ -185,15 +226,16 @@ type
     FAutoExecFuncs: Boolean;
     FOnTitleChanged: TNotifyEvent;
     procedure DoOnUpdateChatItems;
-    function NewMessage(const Text: string; Role: TMessageKind; UseBuffer: Boolean = True; IsAudio: Boolean = False): TFrameMessage;
+    function NewMessage(const Text: string; Role: TMessageKind; UseBuffer: Boolean = True; IsAudio: Boolean = False; Streaming: Boolean = False; const Files: TChatAttachments = nil): TFrameMessage;
     function NewMessageImage(Role: TMessageKind; Images: TArray<string>): TFrameMessage;
     procedure ClearChat;
     procedure SetTyping(const Value: Boolean);
     procedure SetAPI(const Value: IOpenAI);
     procedure SetChatId(const Value: string);
     procedure ShowError(const Text: string);
-    procedure AppendMessages(Response: TChat); overload;
     procedure AppendMessages(Response: TImageGenerations); overload;
+    function BottomScrollPosition: Single;
+    function IsFollowingChat: Boolean;
     procedure ScrollDown(Animate: Boolean = False);
     procedure SetTitle(const Value: string);
     procedure SetMode(const Value: TWindowMode);
@@ -202,9 +244,23 @@ type
     procedure SendRequestImage;
     procedure SendRequestPrompt;
     procedure SetTemperature(const Value: Single);
+    function RequestAPI: IOpenAI;
+    procedure RunRequest(const Work: TFunc<TObject>; const Complete: TProc<TObject>; const Retry: TProc = nil; const Cancel: TProc = nil; const OnFailure: TProc<string> = nil);
+    procedure InvalidateRequests;
+    procedure MarkChanged;
+    procedure EstimateTokens(Sender: TObject; const Content: string; var TokenCount: Int64);
+    function SendingBlocked: Boolean;
+    procedure FinishToolCall(const CallId, Output: string);
+    procedure RestoreContext(const Context: TJSONArray; RestoreAttachments: Boolean);
+    function SaveContext(IncludeAttachments: Boolean): TJSONArray;
+    function AttachmentsFolder: string;
+    procedure AddAttachment(const SourcePath, DisplayName: string);
+    procedure UpdateDraftAttachments;
     procedure RequestPrompt;
+    procedure FlushPromptText;
+    procedure FinishPrompt(Choice: TChatChoice; const ErrorText: string);
     procedure RequestImage(const Prompt: string);
-    procedure RequestAudio(const AudioFile: string);
+    procedure RequestAudio(const AudioFile: string; Temporary: Boolean = False);
     procedure SetLastRequest(const Value: TProc);
     procedure SetMenuItem(const Value: TListBoxItem);
     procedure SetFrequencyPenalty(const Value: Single);
@@ -222,12 +278,10 @@ type
     procedure UpdateSendControls;
     procedure SetOnNeedFuncList(const Value: TOnNeedFuncList);
     function GetFuncs: TArray<IChatFunction>;
-    procedure ProcFunction(Func: TChatFunctionCall);
-    procedure RequestFunc(FuncResult: string);
-    function NewMessageFunc(const FuncName, FuncArgs: string): TFrameMessage;
+    procedure OfferTools(Message: TChatMessage; Legacy: Boolean);
+    function NewMessageFunc(const CallId, FuncName, FuncArgs: string): TFrameMessage;
     procedure FOnMessageTextUpdated(Sender: TObject; const MessageId, Text: string);
     procedure FOnExecuteFunc(Sender: TObject; const FuncName, FuncArgs: string; Callback: TProc<Boolean, string>);
-    procedure ExecuteFunc(const FuncName, FuncArgs: string; Callback: TProc<Boolean, string>);
     procedure SetUseFunctions(const Value: Boolean);
     procedure SetAutoExecFuncs(const Value: Boolean);
     procedure SetOnTitleChanged(const Value: TNotifyEvent);
@@ -235,9 +289,11 @@ type
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
+    procedure Release; override;
     function MakeContentScreenshot: TBitmap;
-    function SaveAsJson: TJSONObject;
-    procedure LoadFromJson(JSON: TJSONObject);
+    function SaveAsJson(IncludeLocalPolicy: Boolean = True): TJSONObject;
+    procedure LoadFromJson(JSON: TJSONObject; RestoreLocalPolicy: Boolean = False);
+    property OnChanged: TNotifyEvent read FOnChanged write FOnChanged;
     property API: IOpenAI read FAPI write SetAPI;
     property ChatId: string read FChatId write SetChatId;
     property Title: string read FTitle write SetTitle;
@@ -273,9 +329,44 @@ uses
   {$IFDEF ANDROID}
   ChatGPT.Android, FMX.Platform.UI.Android,
   {$ENDIF}
+  {$IF Defined(IOS) or Defined(IOS64)}
+  ChatGPT.iOS,
+  {$ENDIF}
   System.DateUtils, ChatGPT.ImportExport, FMX.Text;
 
 {$R *.fmx}
+
+type
+  TChatStreamText = class(TInterfacedObject, IChatStreamText)
+  private
+    FPending: string;
+  public
+    procedure Append(const Delta: string);
+    function Take: string;
+  end;
+
+procedure TChatStreamText.Append(const Delta: string);
+begin
+  if Delta.IsEmpty then
+    Exit;
+  TMonitor.Enter(Self);
+  try
+    FPending := FPending + Delta;
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
+
+function TChatStreamText.Take: string;
+begin
+  TMonitor.Enter(Self);
+  try
+    Result := FPending;
+    FPending := '';
+  finally
+    TMonitor.Exit(Self);
+  end;
+end;
 
 function HumanTime(Value: TTime): string;
 var
@@ -300,28 +391,23 @@ end;
 
 procedure TFrameChat.ShowError(const Text: string);
 begin
-  TThread.Queue(nil,
-    procedure
-    begin
-      var Frame := NewMessage(Text, TMessageKind.Error, False);
-      Frame.IsError := True;
-    end);
+  var Frame := NewMessage(Text, TMessageKind.Error, False);
+  Frame.IsError := True;
 end;
 
 procedure TFrameChat.AppendMessages(Response: TImageGenerations);
 begin
-  try
-    var Images: TArray<string>;
-    SetLength(Images, Length(Response.Data));
-    for var i := 0 to High(Response.Data) do
-      Images[i] := Response.Data[i].Url;
-    NewMessageImage(TMessageKind.Assistant, Images);
-  finally
-    Response.Free;
-  end;
+  var Images: TArray<string>;
+  for var Item in Response.Data do
+    if not Item.Url.IsEmpty then
+      Images := Images + [Item.Url];
+  if Length(Images) > 0 then
+    NewMessageImage(TMessageKind.Assistant, Images)
+  else
+    ShowError('The image provider returned no image URL.');
 end;
 
-function TFrameChat.NewMessageFunc(const FuncName, FuncArgs: string): TFrameMessage;
+function TFrameChat.NewMessageFunc(const CallId, FuncName, FuncArgs: string): TFrameMessage;
 begin
   ChatToUp;
   LayoutWelcome.Visible := False;
@@ -330,7 +416,7 @@ begin
   Result.Position.Y := VertScrollBoxChat.ContentBounds.Height;
   Result.Parent := VertScrollBoxChat;
   Result.Align := TAlignLayout.MostTop;
-  Result.Id := '';
+  Result.Id := CallId;
   Result.OnDelete := FOnMessageDelete;
   Result.OnTextUpdated := FOnMessageTextUpdated;
   TFrameMessage(Result).MessageRole := TMessageKind.Func;
@@ -340,8 +426,6 @@ begin
   TFrameMessage(Result).OnFuncExecute := FOnExecuteFunc;
   Result.StartAnimate;
   DoOnUpdateChatItems;
-  if AutoExecFuncs then
-    TFrameMessage(Result).ExecuteFunc;
 end;
 
 function TFrameChat.NewMessageImage(Role: TMessageKind; Images: TArray<string>): TFrameMessage;
@@ -353,91 +437,175 @@ begin
   Result.Position.Y := VertScrollBoxChat.ContentBounds.Height;
   Result.Parent := VertScrollBoxChat;
   Result.Align := TAlignLayout.MostTop;
-  Result.Id := '';
+  Result.Id := TGUID.NewGuid.ToString;
   Result.OnDelete := FOnMessageDelete;
   Result.OnTextUpdated := FOnMessageTextUpdated;
   TFrameMessage(Result).MessageRole := Role;
-  TFrameMessage(Result).Images := Images;
+  Result.AllowImageDownloads := True;
+  Result.Images := Images;
   Result.StartAnimate;
   DoOnUpdateChatItems;
 end;
 
-procedure TFrameChat.ExecuteFunc(const FuncName, FuncArgs: string; Callback: TProc<Boolean, string>);
+procedure TFrameChat.OfferTools(Message: TChatMessage; Legacy: Boolean);
 begin
-  var Funcs := GetFuncs;
-  for var Item in Funcs do
-    if Item.Name = FuncName then
+  var Calls: TArray<TPendingChatCall>;
+  if Legacy and (Message.FunctionCall <> nil) and not Message.FunctionCall.Name.IsEmpty then
+  begin
+    var Call: TPendingChatCall;
+    Call.Call := TChatToolCallBuild.Create(TGUID.NewGuid.ToString, '',
+      TFunctionCallBuild.Create(Message.FunctionCall.Name, Message.FunctionCall.Arguments));
+    Calls := [Call];
+  end
+  else
+    for var Tool in Message.ToolCalls do
     begin
-      TTask.Run(
-        procedure
+      if (Tool = nil) or (Tool.&Function = nil) or Tool.Id.IsEmpty or
+        Tool.&Function.Name.IsEmpty or (not Tool.&Type.IsEmpty and (Tool.&Type <> 'function')) then
+      begin
+        ShowError('The provider returned an unsupported function call.');
+        Exit;
+      end;
+      for var Existing in Calls do
+        if Existing.Call.Id = Tool.Id then
         begin
-          var FuncResult := '';
-          var ErrorText: string;
-          try
-            try
-              FuncResult := Item.Execute(FuncArgs);
-            except
-              on E: Exception do
-              begin
-                ErrorText := E.Message;
-                FuncResult := '';
-              end;
-            end;
-            TThread.Queue(nil,
-              procedure
-              begin
-                Callback(not FuncResult.IsEmpty, ErrorText);
-                if not FuncResult.IsEmpty then
-                begin
-                  FBuffer.NewFunc(FuncName, FuncResult, TGUID.NewGuid.ToString);
-                  RequestFunc(FuncResult);
-                end;
-              end);
-          finally
-            //
-          end;
-        end);
-      Exit;
+          ShowError('The provider returned a duplicate function call ID.');
+          Exit;
+        end;
+      var Call: TPendingChatCall;
+      Call.Call := TChatToolCallBuild.Create(Tool.Id, 'function',
+        TFunctionCallBuild.Create(Tool.&Function.Name, Tool.&Function.Arguments));
+      Calls := Calls + [Call];
     end;
-  Callback(False, 'Function not found');
-end;
 
-procedure TFrameChat.ProcFunction(Func: TChatFunctionCall);
-begin
-  FBuffer.NewAsistantFunc(Func.Name, Func.Arguments, TGUID.NewGuid.ToString);
-  var Funcs := GetFuncs;
-  for var Item in Funcs do
-    if Item.Name = Func.Name then
-    begin
-      NewMessageFunc(Func.Name, Func.Arguments);
-      Exit;
-    end;
-  ShowError('Function with name "' + Func.Name + '" not found');
-end;
-
-procedure TFrameChat.AppendMessages(Response: TChat);
-begin
-  try
-    for var Item in Response.Choices do
-      if Item.FinishReason = TFinishReason.FunctionCall then
-        ProcFunction(Item.Message.FunctionCall)
-      else
-        NewMessage(Item.Message.Content, TMessageKind.Assistant);
-  finally
-    Response.Free;
+  if Length(Calls) = 0 then
+  begin
+    ShowError('The provider returned an unsupported or empty function call.');
+    Exit;
   end;
+  if not UseFunctions then
+  begin
+    ShowError('Function calls are disabled for this chat.');
+    Exit;
+  end;
+  FPendingCalls := Calls;
+  FPendingReply := Message.Content;
+  var Frames: TArray<TFrameMessage>;
+  for var Call in Calls do
+    Frames := Frames + [NewMessageFunc(Call.Call.Id, Call.Call.&Function.Name, Call.Call.&Function.Arguments)];
+  // Only the read-only weather function has an automatic execution policy.
+  if AutoExecFuncs and not FAutomaticToolUsed and (Length(Frames) = 1) and
+    (Frames[0].FuncName = 'get_current_weather') then
+  begin
+    FAutomaticToolUsed := True;
+    Frames[0].ExecuteFunc;
+  end;
+end;
+
+procedure TFrameChat.FinishToolCall(const CallId, Output: string);
+begin
+  for var Index := 0 to High(FPendingCalls) do
+    if FPendingCalls[Index].Call.Id = CallId then
+    begin
+      FPendingCalls[Index].ResultText := Output;
+      FPendingCalls[Index].Resolved := True;
+      Break;
+    end;
+  for var Pending in FPendingCalls do
+    if not Pending.Resolved then
+      Exit;
+  if Length(FPendingCalls) = 0 then
+    Exit;
+
+  if FPendingCalls[0].Call.&Type.IsEmpty then
+  begin
+    var First := FPendingCalls[0];
+    FBuffer.NewAsistantFunc(First.Call.&Function.Name, First.Call.&Function.Arguments, TGUID.NewGuid.ToString);
+    FBuffer.NewFunc(First.Call.&Function.Name, First.ResultText, TGUID.NewGuid.ToString);
+  end
+  else
+  begin
+    var Calls: TArray<TChatToolCallBuild>;
+    for var Pending in FPendingCalls do
+      Calls := Calls + [Pending.Call];
+    FBuffer.NewAsistantTool(FPendingReply, Calls, TGUID.NewGuid.ToString);
+    for var Pending in FPendingCalls do
+      FBuffer.NewTool(Pending.ResultText, Pending.Call.Id, '', TGUID.NewGuid.ToString);
+  end;
+  FPendingCalls := nil;
+  FPendingReply := '';
+  MarkChanged;
+  RequestPrompt;
 end;
 
 procedure TFrameChat.AppendAudio(Response: TAudioTranscriptionObject);
 begin
+  NewMessage(Response.Text, TMessageKind.Assistant, True, True);
+end;
+
+function TFrameChat.SaveContext(IncludeAttachments: Boolean): TJSONArray;
+begin
+  Result := TJSONArray.Create;
   try
-    NewMessage(Response.Text, TMessageKind.Assistant, True, True);
-  finally
-    Response.Free;
+    for var Item in FBuffer do
+    begin
+      var Entry := TJSONObject.Create;
+      Result.AddElement(Entry);
+      Entry.AddPair('role', Item.Role.ToString);
+      Entry.AddPair('content', Item.Content);
+      Entry.AddPair('id', Item.Tag);
+      Entry.AddPair('name', Item.Name);
+      Entry.AddPair('tool_call_id', Item.ToolCallId);
+      Entry.AddPair('func_name', Item.FunctionCall.Name);
+      Entry.AddPair('func_args', Item.FunctionCall.Arguments);
+      var Files: TChatAttachments;
+      if IncludeAttachments and FMessageAttachments.TryGetValue(Item.Tag, Files) then
+        Entry.AddPair('attachments', AttachmentsToJson(Files));
+      if Length(Item.ToolCalls) > 0 then
+      begin
+        var Calls := TJSONArray.Create;
+        Entry.AddPair('tool_calls', Calls);
+        for var Call in Item.ToolCalls do
+          Calls.AddElement(TJSONObject.Create.AddPair('id', Call.Id)
+            .AddPair('name', Call.&Function.Name).AddPair('arguments', Call.&Function.Arguments));
+      end;
+    end;
+  except
+    Result.Free;
+    raise;
   end;
 end;
 
-function TFrameChat.SaveAsJson: TJSONObject;
+procedure TFrameChat.RestoreContext(const Context: TJSONArray; RestoreAttachments: Boolean);
+begin
+  for var Value in Context do
+    if Value is TJSONObject then
+    begin
+      var Entry := TJSONObject(Value);
+      var Item := Default(TChatMessageBuild);
+      Item.Role := TMessageRole.FromString(Entry.GetValue('role', 'user'));
+      Item.Content := Entry.GetValue('content', '');
+      Item.Tag := Entry.GetValue('id', TGUID.NewGuid.ToString);
+      Item.Name := Entry.GetValue('name', '');
+      Item.ToolCallId := Entry.GetValue('tool_call_id', '');
+      Item.FunctionCall := TFunctionCallBuild.Create(Entry.GetValue('func_name', ''), Entry.GetValue('func_args', ''));
+      var Calls: TJSONArray;
+      if Entry.TryGetValue<TJSONArray>('tool_calls', Calls) then
+        for var Call in Calls do
+          if Call is TJSONObject then
+            Item.ToolCalls := Item.ToolCalls + [TChatToolCallBuild.Create(Call.GetValue('id', ''), 'function',
+              TFunctionCallBuild.Create(Call.GetValue('name', ''), Call.GetValue('arguments', '')))];
+      if RestoreAttachments and (Item.Role = TMessageRole.User) then
+      begin
+        var Files := AttachmentsFromJson(Entry, 'attachments');
+        if Length(Files) > 0 then
+          FMessageAttachments.AddOrSetValue(Item.Tag, Files);
+      end;
+      FBuffer.Add(Item);
+    end;
+end;
+
+function TFrameChat.SaveAsJson(IncludeLocalPolicy: Boolean): TJSONObject;
 begin
   Result := TJSONObject.Create;
   try
@@ -455,22 +623,85 @@ begin
     Result.AddPair('model', Model);
     Result.AddPair('is_image_mode', IsImageMode);
     Result.AddPair('draft', MemoQuery.Text);
-    Result.AddPair('use_functions', UseFunctions);
-    Result.AddPair('auto_exec_funcs', AutoExecFuncs);
+    if IncludeLocalPolicy then
+    begin
+      if Length(FDraftAttachments) > 0 then
+        Result.AddPair('draft_attachments', AttachmentsToJson(FDraftAttachments));
+      Result.AddPair('use_functions', UseFunctions);
+      Result.AddPair('auto_exec_funcs', AutoExecFuncs);
+    end;
+    Result.AddPair('context', SaveContext(IncludeLocalPolicy));
 
     for var Control in VertScrollBoxChat.Content.Controls do
-      if Control is TFrameMessage then
+      if (Control is TFrameMessage) and (Control <> FStreamMessage) then
         if not TFrameMessage(Control).IsError then
           if not (TFrameMessage(Control).MessageRole in [TMessageKind.Error, TMessageKind.Func]) then
             JArray.Add(TFrameMessage(Control).ToJsonObject);
   except
-    //
+    Result.Free;
+    raise;
   end;
 end;
 
 procedure TFrameChat.FOnExecuteFunc(Sender: TObject; const FuncName, FuncArgs: string; Callback: TProc<Boolean, string>);
 begin
-  ExecuteFunc(FuncName, FuncArgs, Callback);
+  if FIsTyping then
+  begin
+    Callback(False, 'Another request is running.');
+    Exit;
+  end;
+  var CallId := TFrameMessage(Sender).Id;
+  var IsPending := False;
+  for var Pending in FPendingCalls do
+    if (Pending.Call.Id = CallId) and not Pending.Resolved then
+    begin
+      IsPending := True;
+      Break;
+    end;
+  if not IsPending then
+  begin
+    Callback(False, 'This function call is no longer pending.');
+    Exit;
+  end;
+
+  for var Item in GetFuncs do
+    if Item.Name = FuncName then
+    begin
+      var TrustedFunction := Item;
+      FExecutingCallId := CallId;
+      RunRequest(
+        function: TObject
+        begin
+          Result := TStringStream.Create(TrustedFunction.Execute(FuncArgs));
+        end,
+        procedure(Response: TObject)
+        begin
+          var Output := TStringStream(Response).DataString;
+          if Output.IsEmpty then
+            Output := '{"error":"The function returned no result."}';
+          for var Control in VertScrollBoxChat.Content.Controls do
+            if (Control is TFrameMessage) and (TFrameMessage(Control).Id = CallId) then
+            begin
+              Callback(True, '');
+              Break;
+            end;
+          FExecutingCallId := '';
+          FinishToolCall(CallId, Output);
+        end, nil, nil,
+        procedure(ErrorText: string)
+        begin
+          FExecutingCallId := '';
+          for var Control in VertScrollBoxChat.Content.Controls do
+            if (Control is TFrameMessage) and (TFrameMessage(Control).Id = CallId) then
+            begin
+              Callback(False, ErrorText);
+              Exit;
+            end;
+          FinishToolCall(CallId, '{"error":"The function failed."}');
+        end);
+      Exit;
+    end;
+  Callback(False, 'The function is disabled or unavailable.');
 end;
 
 procedure TFrameChat.FOnMessageDelete(Sender: TObject);
@@ -480,6 +711,15 @@ begin
   if not (Sender is TFrameMessage) then
     Exit;
   FBuffer.DeleteByTag(Frame.Id);
+  FMessageAttachments.Remove(Frame.Id);
+  if (Frame.MessageRole = TMessageKind.Func) and (Frame.Id <> FExecutingCallId) then
+    for var Pending in FPendingCalls do
+      if (Pending.Call.Id = Frame.Id) and not Pending.Resolved then
+      begin
+        FinishToolCall(Frame.Id, '{"error":"The user declined this function call."}');
+        Break;
+      end;
+  MarkChanged;
   if VertScrollBoxChat.Content.ControlsCount <= 3 then
     LayoutWelcome.Visible := True;
 end;
@@ -491,6 +731,7 @@ begin
   if not (Sender is TFrameMessage) then
     Exit;
   FBuffer.SetContentByTag(MessageId, Text);
+  MarkChanged;
 end;
 
 function TFrameChat.GenerateAudioFileName: string;
@@ -500,106 +741,133 @@ end;
 
 procedure TFrameChat.Init;
 begin
-  //Opacity := 0;
-  //TAnimator.AnimateFloat(Self, 'Opacity', 1);
   {$IFNDEF MOBILE}
   MemoQuery.SetFocus;
   {$ENDIF}
-  TThread.ForceQueue(nil,
-    procedure
-    begin
-      MemoQuery.PrepareForPaint;
-      MemoQueryChange(nil);
-    end);
+  MemoQuery.PrepareForPaint;
+  MemoQueryChange(nil);
 end;
 
-procedure TFrameChat.LoadFromJson(JSON: TJSONObject);
+procedure TFrameChat.LoadFromJson(JSON: TJSONObject; RestoreLocalPolicy: Boolean);
 begin
   var ItemCount: Integer := 0;
-  var LastRoleIsUser: Boolean := False;
-  if FChatId.IsEmpty then
-    FChatId := JSON.GetValue('chat_id', TGUID.NewGuid.ToString);
-  Title := JSON.GetValue('title', FTitle);
-  FTemperature := JSON.GetValue('temperature', FTemperature);
-  FrequencyPenalty := JSON.GetValue<Single>('frequency_penalty', FrequencyPenalty);
-  PresencePenalty := JSON.GetValue<Single>('presence_penalty', PresencePenalty);
-  TopP := JSON.GetValue<Single>('top_p', TopP);
-  Model := JSON.GetValue('model', Model);
-  MaxTokens := JSON.GetValue<Integer>('max_tokens', MaxTokens);
-  MaxTokensQuery := JSON.GetValue<Integer>('max_tokens_query', MaxTokensQuery);
-  IsImageMode := JSON.GetValue('is_image_mode', IsImageMode);
-  UseFunctions := JSON.GetValue('use_functions', UseFunctions);
-  AutoExecFuncs := JSON.GetValue('auto_exec_funcs', AutoExecFuncs);
-  MemoQuery.Text := JSON.GetValue('draft', MemoQuery.Text);
-  MemoQuery.SelStart := MemoQuery.Text.Length;
-  MemoQuery.SelLength := 0;
-
-  var JArray: TJSONArray;
-  if JSON.TryGetValue<TJSONArray>('items', JArray) then
-    for var JItem in JArray do
+  var Context: TJSONArray;
+  var HasContext := JSON.TryGetValue<TJSONArray>('context', Context);
+  FLoading := True;
+  try
+    if FChatId.IsEmpty then
+      FChatId := JSON.GetValue('chat_id', TGUID.NewGuid.ToString);
+    Title := JSON.GetValue('title', FTitle);
+    FTemperature := JSON.GetValue('temperature', FTemperature);
+    FrequencyPenalty := JSON.GetValue<Single>('frequency_penalty', FrequencyPenalty);
+    PresencePenalty := JSON.GetValue<Single>('presence_penalty', PresencePenalty);
+    TopP := JSON.GetValue<Single>('top_p', TopP);
+    Model := JSON.GetValue('model', Model);
+    MaxTokens := JSON.GetValue<Integer>('max_tokens', MaxTokens);
+    MaxTokensQuery := JSON.GetValue<Integer>('max_tokens_query', MaxTokensQuery);
+    IsImageMode := JSON.GetValue('is_image_mode', IsImageMode);
+    if RestoreLocalPolicy then
     begin
-      var Item: TChatMessageBuild;
-      var IsAudio := JItem.GetValue('is_audio', False);
-
-      Item.Role := TMessageRole.FromString(JItem.GetValue('role', 'user'));
-      Item.Content := JItem.GetValue('content', '');
-      Item.Tag := JItem.GetValue('id', TGUID.NewGuid.ToString);
-      Item.Name := JItem.GetValue('name', '');
-      var Func: TFunctionCallBuild;
-      Func.Name := JItem.GetValue('func_name', '');
-      Func.Arguments := JItem.GetValue('func_args', '');
-      Item.FunctionCall := Func;
-
-      if not (IsAudio and (Item.Role = TMessageRole.User)) then
-        FBuffer.Add(Item);
-
-      var Frame := TFrameMessage.Create(VertScrollBoxChat);
-      Frame.Position.Y := VertScrollBoxChat.ContentBounds.Height;
-      VertScrollBoxChat.AddObject(Frame);
-      Frame.Align := TAlignLayout.MostTop;
-      case Item.Role of
-        TMessageRole.System:
-          Frame.MessageRole := TMessageKind.System;
-        TMessageRole.User:
-          Frame.MessageRole := TMessageKind.User;
-        TMessageRole.Assistant:
-          Frame.MessageRole := TMessageKind.Assistant;
-        TMessageRole.Func:
-          Frame.MessageRole := TMessageKind.Func;
-      end;
-      Frame.OnDelete := FOnMessageDelete;
-      Frame.OnTextUpdated := FOnMessageTextUpdated;
-      Frame.Id := Item.Tag;
-      Frame.Text := Item.Content;
-      Frame.IsAudio := IsAudio;
-      Frame.Images := JItem.GetValue<TArray<string>>('images', []);
-      Frame.FuncName := Item.FunctionCall.Name;
-      Frame.FuncArgs := Item.FunctionCall.Arguments;
-      Frame.FuncState := TMessageFuncState(JItem.GetValue('func_state', 0));
-      if not Frame.FuncName.IsEmpty then
-        Frame.OnFuncExecute := FOnExecuteFunc;
-      Frame.SetMode(FMode);
-      Frame.UpdateContentSize;
-      Inc(ItemCount);
+      UseFunctions := JSON.GetValue('use_functions', UseFunctions);
+      AutoExecFuncs := JSON.GetValue('auto_exec_funcs', AutoExecFuncs);
+      FDraftAttachments := nil;
+      for var Entry in AttachmentsFromJson(JSON, 'draft_attachments') do
+        if TFile.Exists(Entry.FilePath(AttachmentsFolder)) then
+          FDraftAttachments := FDraftAttachments + [Entry];
+      UpdateDraftAttachments;
     end;
-  DoOnUpdateChatItems;
-  if ItemCount > 0 then
-  begin
-    LayoutWelcome.Visible := False;
-    IsFirstMessage := False;
-    ScrollDown;
-    if LastRoleIsUser then
-      LastRequest := RequestPrompt;
+    MemoQuery.Text := JSON.GetValue('draft', MemoQuery.Text);
+    MemoQuery.SelStart := MemoQuery.Text.Length;
+    MemoQuery.SelLength := 0;
+
+    var JArray: TJSONArray;
+    if JSON.TryGetValue<TJSONArray>('items', JArray) then
+      for var JItem in JArray do
+      begin
+        if not (JItem is TJSONObject) then
+          Continue;
+        var Item := Default(TChatMessageBuild);
+        var IsAudio := JItem.GetValue('is_audio', False);
+
+        Item.Role := TMessageRole.FromString(JItem.GetValue('role', 'user'));
+        Item.Content := JItem.GetValue('content', '');
+        Item.Tag := JItem.GetValue('id', TGUID.NewGuid.ToString);
+        Item.Name := JItem.GetValue('name', '');
+        var Images := JItem.GetValue<TArray<string>>('images', []);
+        if not HasContext and (Length(Images) = 0) and not (IsAudio and (Item.Role = TMessageRole.User)) and
+          (Item.Role in [TMessageRole.System, TMessageRole.User, TMessageRole.Assistant]) then
+          FBuffer.Add(Item);
+
+        var Frame := TFrameMessage.Create(VertScrollBoxChat);
+        Frame.Position.Y := VertScrollBoxChat.ContentBounds.Height;
+        VertScrollBoxChat.AddObject(Frame);
+        Frame.Align := TAlignLayout.MostTop;
+        case Item.Role of
+          TMessageRole.System:
+            Frame.MessageRole := TMessageKind.System;
+          TMessageRole.User:
+            Frame.MessageRole := TMessageKind.User;
+          TMessageRole.Assistant:
+            Frame.MessageRole := TMessageKind.Assistant;
+          TMessageRole.Func:
+            Frame.MessageRole := TMessageKind.Func;
+        end;
+        Frame.OnDelete := FOnMessageDelete;
+        Frame.OnTextUpdated := FOnMessageTextUpdated;
+        Frame.Id := Item.Tag;
+        Frame.Text := Item.Content;
+        Frame.AttachmentNames := JItem.GetValue<TArray<string>>('attachment_names', []);
+        Frame.IsAudio := IsAudio;
+        Frame.Images := Images;
+        Frame.SetMode(FMode);
+        Frame.UpdateContentSize;
+        Inc(ItemCount);
+      end;
+    if HasContext then
+      RestoreContext(Context, RestoreLocalPolicy);
+    DoOnUpdateChatItems;
+    if ItemCount > 0 then
+    begin
+      LayoutWelcome.Visible := False;
+      IsFirstMessage := False;
+      ScrollDown;
+    end;
+  finally
+    FLoading := False;
   end;
+  MarkChanged;
+end;
+
+function TFrameChat.BottomScrollPosition: Single;
+begin
+  Result := Max(VertScrollBoxChat.ContentBounds.Top,
+    VertScrollBoxChat.ContentBounds.Bottom - VertScrollBoxChat.ClientHeight);
+end;
+
+function TFrameChat.IsFollowingChat: Boolean;
+begin
+  var Position := VertScrollBoxChat.ViewportPosition.Y;
+  // The window or composer can move the bottom before the next batch arrives.
+  var AtLastBottom := (FStreamText <> nil) and (FStreamFollowPosition >= 0) and
+    SameValue(Position, FStreamFollowPosition, 2);
+  Result := (AtLastBottom or (Position >= BottomScrollPosition - 2)) and
+    not VertScrollBoxChat.AniCalculations.Down and VertScrollBoxChat.AniCalculations.LowVelocity and
+    ((Root = nil) or (Root.Captured = nil) or not VertScrollBoxChat.IsChild(Root.Captured.GetObject));
 end;
 
 procedure TFrameChat.ScrollDown(Animate: Boolean = False);
 begin
-  VertScrollBoxChat.RecalcSize;
+  VertScrollBoxChat.RealignContent;
+  var Bottom := BottomScrollPosition;
+  TAnimator.DetachPropertyAnimation(VertScrollBoxChat, 'ViewPositionY');
   if Animate then
-    TAnimator.AnimateFloat(VertScrollBoxChat, 'ViewPositionY', VertScrollBoxChat.ContentBounds.Height - VertScrollBoxChat.Height, 1, TAnimationType.out, TInterpolationType.Circular)
+    TAnimator.AnimateFloat(VertScrollBoxChat, 'ViewPositionY', Bottom, 1, TAnimationType.out, TInterpolationType.Circular)
   else
-    VertScrollBoxChat.ViewportPosition := TPointF.Create(0, VertScrollBoxChat.ContentBounds.Height - VertScrollBoxChat.Height);
+  begin
+    VertScrollBoxChat.ViewportPosition := PointF(0, Bottom);
+    if FStreamText <> nil then
+      FStreamFollowPosition := VertScrollBoxChat.ViewportPosition.Y;
+  end;
 end;
 
 function TFrameChat.MakeContentScreenshot: TBitmap;
@@ -655,6 +923,7 @@ begin
       else
         Frame.EditQueryMaxToken.Text := '';
       Frame.ComboEditModel.Text := Model;
+      Frame.ConfigureModelLookup(API);
       Frame.TrackBarTopP.Value := TopP * 10;
       Frame.SwitchUseFunctions.IsChecked := UseFunctions;
       Frame.SwitchAutoExecFuncs.IsChecked := AutoExecFuncs;
@@ -676,9 +945,129 @@ begin
     end);
 end;
 
+function TFrameChat.AttachmentsFolder: string;
+begin
+  Result := TPath.Combine(Manager.AppFolder, 'attachments');
+end;
+
+procedure TFrameChat.AddAttachment(const SourcePath, DisplayName: string);
+begin
+  var Folder := AttachmentsFolder;
+  var Remaining: Int64 := MaxChatAttachmentBytes;
+  for var Entry in FDraftAttachments do
+    Dec(Remaining, TFile.GetSize(Entry.FilePath(Folder)));
+  var FileEntry := TChatAttachment.Store(Folder, SourcePath, DisplayName, Remaining);
+  FDraftAttachments := FDraftAttachments + [FileEntry];
+  UpdateDraftAttachments;
+  MarkChanged;
+end;
+
+procedure TFrameChat.UpdateDraftAttachments;
+begin
+  ListBoxAttachments.BeginUpdate;
+  try
+    while ListBoxAttachments.Count > 0 do
+    begin
+      var Item := ListBoxAttachments.ListItems[0];
+      if (Root <> nil) and (Root.Captured <> nil) and Item.IsChild(Root.Captured.GetObject) then
+        Root.Captured := nil;
+      Item.Parent := nil;
+      Item.Release;
+    end;
+    for var Entry in FDraftAttachments do
+    begin
+      var Item := TListBoxItem.Create(ListBoxAttachments);
+      Item.Text := Entry.Name;
+      Item.StyledSettings := Item.StyledSettings - [TStyledSetting.Other];
+      Item.TextSettings.WordWrap := False;
+      Item.TextSettings.Trimming := TTextTrimming.Character;
+      Item.Hint := Entry.Name;
+      Item.ParentShowHint := False;
+      Item.ShowHint := True;
+      Item.Parent := ListBoxAttachments;
+    end;
+    ListBoxAttachments.ItemIndex := ListBoxAttachments.Count - 1;
+  finally
+    ListBoxAttachments.EndUpdate;
+  end;
+  LayoutAttachments.Visible := Length(FDraftAttachments) > 0;
+  LayoutAttachments.Height := Min(Length(FDraftAttachments), 4) * ListBoxAttachments.ItemHeight + 4;
+  MemoQueryChange(nil);
+  if ListBoxAttachments.ItemIndex >= 0 then
+    ListBoxAttachments.ScrollToItem(ListBoxAttachments.ListItems[ListBoxAttachments.ItemIndex]);
+end;
+
+procedure TFrameChat.ButtonRemoveAttachmentClick(Sender: TObject);
+begin
+  var Index := ListBoxAttachments.ItemIndex;
+  if (Index < 0) or (Index >= Length(FDraftAttachments)) then
+    Exit;
+  var FileName := FDraftAttachments[Index].FilePath(AttachmentsFolder);
+  FDraftAttachments := Copy(FDraftAttachments, 0, Index) +
+    Copy(FDraftAttachments, Index + 1, Length(FDraftAttachments) - Index - 1);
+  UpdateDraftAttachments;
+  MarkChanged;
+  try
+    TFile.Delete(FileName);
+  except
+    on E: EInOutError do
+      ShowError(E.Message);
+  end;
+end;
+
+procedure TFrameChat.ButtonAttachFilesClick(Sender: TObject);
+begin
+  if IsImageMode then
+    Exit;
+  {$IFDEF ANDROID}
+  try
+    var KeepAlive := FLifetime;
+    var Life := FLifetimeState;
+    OpenFileDialog('*/*', MaxChatAttachmentBytes,
+      procedure(FilePath, DisplayName: string)
+      begin
+        try
+          if (KeepAlive <> nil) and Life.Active and not IsImageMode then
+            AddAttachment(FilePath, DisplayName);
+        finally
+          TFile.Delete(FilePath);
+        end;
+      end);
+  except
+    on E: Exception do
+      ShowError(E.Message);
+  end;
+  {$ELSEIF Defined(IOS) or Defined(IOS64)}
+  try
+    var KeepAlive := FLifetime;
+    var Life := FLifetimeState;
+    if (Root = nil) or not (Root.GetObject is TCommonCustomForm) then
+      Exit;
+    OpenAttachmentPicker(TCommonCustomForm(Root.GetObject),
+      procedure(FilePath, DisplayName: string)
+      begin
+        if (KeepAlive <> nil) and Life.Active and not IsImageMode then
+          AddAttachment(FilePath, DisplayName);
+      end);
+  except
+    on E: Exception do
+      ShowError(E.Message);
+  end;
+  {$ELSE}
+  if OpenDialogAttachments.Execute then
+    for var FileName in OpenDialogAttachments.Files do
+    try
+      AddAttachment(FileName, TPath.GetFileName(FileName));
+    except
+      on E: Exception do
+        ShowError(E.Message);
+    end;
+  {$ENDIF}
+end;
+
 procedure TFrameChat.ButtonAudioClick(Sender: TObject);
 begin
-  if FIsTyping then
+  if SendingBlocked then
     Exit;
   {$IFNDEF ANDROID}
   if not OpenDialogAudio.Execute then
@@ -689,12 +1078,23 @@ begin
   RequestAudio(AudioFile);
   {$ELSE}
   try
-    OpenFileDialog('*/*',
+    var KeepAlive := FLifetime;
+    var Life := FLifetimeState;
+    OpenFileDialog('audio/*',
       procedure(FilePath: string)
       begin
-        //MemoQuery.Text := '';
+        if (KeepAlive = nil) or not Life.Active then
+        begin
+          TFile.Delete(FilePath);
+          Exit;
+        end;
+        if SendingBlocked then
+        begin
+          TFile.Delete(FilePath);
+          Exit;
+        end;
         NewMessage(TPath.GetFileName(FilePath), TMessageKind.User, False, True);
-        RequestAudio(FilePath);
+        RequestAudio(FilePath, True);
       end);
   except
     on E: Exception do
@@ -705,56 +1105,54 @@ end;
 
 procedure TFrameChat.ButtonContinueClick(Sender: TObject);
 begin
-  RequestPrompt;
+  if not SendingBlocked then
+  begin
+    FAutomaticToolUsed := False;
+    RequestPrompt;
+  end;
 end;
 
-procedure TFrameChat.RequestAudio(const AudioFile: string);
+procedure TFrameChat.RequestAudio(const AudioFile: string; Temporary: Boolean);
 begin
-  SetTyping(True);
-  ScrollDown;
-  LastRequest := nil;
-  TTask.Run(
+  var Client := RequestAPI;
+  var Heat := Temperature / 2;
+  var Cancellation: IRequestCancellation := TRequestCancellation.Create;
+  var RemoveTemporary: TProc :=
     procedure
     begin
+      if Temporary and TFile.Exists(AudioFile) then
       try
-        var Audio := API.Audio.CreateTranscription(
-          procedure(Params: TAudioTranscription)
-          begin
-            Params.&File(AudioFile);
-            Params.Temperature(Temperature / 2);
-            Params.Language('ru');
-          end);
-        TThread.Queue(nil,
-          procedure
-          begin
-            AppendAudio(Audio);
-          end);
+        TFile.Delete(AudioFile);
       except
-        on E: OpenAIException do
-        begin
-          ShowError(E.Message);
-          LastRequest :=
-            procedure
-            begin
-              RequestAudio(AudioFile);
-            end;
-        end;
-        on E: Exception do
-        begin
-          ShowError(E.Message);
-          LastRequest :=
-            procedure
-            begin
-              RequestAudio(AudioFile);
-            end;
-        end;
+        // The file remains in the OS temporary directory if it could not be removed.
       end;
-      TThread.Queue(nil,
-        procedure
+    end;
+  RunRequest(
+    function: TObject
+    begin
+      Client.API.Cancellation := Cancellation;
+      Result := Client.Audio.CreateTranscription(
+        procedure(Params: TAudioTranscription)
         begin
-          SetTyping(False);
+          Params.&File(AudioFile);
+          Params.Temperature(Heat);
+          Params.Language('ru');
         end);
-    end, FPool);
+      RemoveTemporary();
+    end,
+    procedure(Response: TObject)
+    begin
+      AppendAudio(TAudioTranscriptionObject(Response));
+    end,
+    procedure
+    begin
+      RequestAudio(AudioFile, Temporary);
+    end,
+    procedure
+    begin
+      Cancellation.Cancel;
+      RemoveTemporary();
+    end);
 end;
 
 procedure TFrameChat.ButtonExample1Click(Sender: TObject);
@@ -802,11 +1200,16 @@ begin
       MemoQuery.SetFocus;
       if not Success then
         Exit;
+      if not Frame.RadioButtonExport.IsChecked and SendingBlocked then
+      begin
+        ShowError('Finish the current request or function calls before importing.');
+        Exit;
+      end;
       if Frame.RadioButtonExport.IsChecked then
       begin
         if Frame.EditExport.Text.EndsWith('.json') then
         begin
-          var JSON := SaveAsJson;
+          var JSON := SaveAsJson(False);
           if Assigned(JSON) then
           try
             TFile.WriteAllText(Frame.EditExport.Text, JSON.ToJSON, TEncoding.UTF8);
@@ -835,7 +1238,17 @@ begin
         var JSON := TJSONObject.ParseJSONValue(TFile.ReadAllText(Frame.EditImport.Text, TEncoding.UTF8));
         if Assigned(JSON) then
         try
-          LoadFromJson(JSON as TJSONObject);
+          if JSON is TJSONObject then
+          begin
+            try
+              LoadFromJson(TJSONObject(JSON))
+            except
+              on E: Exception do
+                ShowError('Unable to import chat: ' + E.Message);
+            end;
+          end
+          else
+            ShowError('The import must contain a chat object.');
         finally
           JSON.Free;
         end;
@@ -856,7 +1269,7 @@ end;
 
 procedure TFrameChat.SendRequestImage;
 begin
-  if FIsTyping then
+  if SendingBlocked then
     Exit;
   var Prompt := MemoQuery.Text;
   if Prompt.IsEmpty then
@@ -868,58 +1281,53 @@ end;
 
 procedure TFrameChat.RequestImage(const Prompt: string);
 begin
-  SetTyping(True);
-  ScrollDown;
-  LastRequest := nil;
-  TTask.Run(
+  var Client := RequestAPI;
+  var ChatKey := FChatId;
+  var Cancellation: IRequestCancellation := TRequestCancellation.Create;
+  RunRequest(
+    function: TObject
+    begin
+      Client.API.Cancellation := Cancellation;
+      Result := Client.Image.Create(
+        procedure(Params: TImageCreateParams)
+        begin
+          Params.Prompt(Prompt);
+          Params.ResponseFormat(TImageResponseFormat.Url);
+          Params.Quality(TImageQuality.Standard);
+          Params.Model('dall-e-3');
+          Params.Size(TImageSize.s1024x1024);
+          Params.User(ChatKey);
+        end);
+    end,
+    procedure(Response: TObject)
+    begin
+      AppendMessages(TImageGenerations(Response));
+    end,
     procedure
     begin
-      try
-        var Images := API.Image.Create(
-          procedure(Params: TImageCreateParams)
-          begin
-            Params.Prompt(Prompt);
-            Params.ResponseFormat(TImageResponseFormat.Url);
-            Params.Quality(TImageQuality.Standard);
-            //Params.N(4);
-            Params.Model('dall-e-3');
-            Params.Size(TImageSize.s1024x1024);
-            Params.User(FChatId);
-          end);
-        TThread.Queue(nil,
-          procedure
-          begin
-            AppendMessages(Images);
-          end);
-      except
-        on E: Exception do
-        begin
-          ShowError(E.Message);
-          LastRequest :=
-            procedure
-            begin
-              RequestImage(Prompt);
-            end;
-        end;
-      end;
-      TThread.Queue(nil,
-        procedure
-        begin
-          SetTyping(False);
-        end);
-    end, FPool);
+      RequestImage(Prompt);
+    end,
+    procedure
+    begin
+      Cancellation.Cancel;
+    end);
 end;
 
 procedure TFrameChat.SendRequestPrompt;
 begin
-  if FIsTyping then
+  if SendingBlocked then
     Exit;
   var Prompt := MemoQuery.Text.Trim([' ', #13, #10]);
-  if Prompt.IsEmpty then
+  var Files := FDraftAttachments;
+  if Prompt.IsEmpty and (Length(Files) = 0) then
     Exit;
+  FDraftAttachments := nil;
+  UpdateDraftAttachments;
   MemoQuery.Text := '';
-  NewMessage(Prompt, TMessageKind.User);
-  if (not Prompt.StartsWith('/system ')) and (not Prompt.StartsWith('/assistant ')) and (not Prompt.StartsWith('/user ')) then
+  FAutomaticToolUsed := False;
+  NewMessage(Prompt, TMessageKind.User, True, False, False, Files);
+  if (Length(Files) > 0) or
+    (not Prompt.StartsWith('/system ') and not Prompt.StartsWith('/assistant ') and not Prompt.StartsWith('/user ')) then
     RequestPrompt;
 end;
 
@@ -937,131 +1345,305 @@ begin
     Result := Result + [TChatToolFunctionParam.Create(Item)];
 end;
 
-procedure TFrameChat.RequestFunc(FuncResult: string);
+function TFrameChat.RequestAPI: IOpenAI;
 begin
+  Result := SnapshotOpenAI(API);
+end;
+
+procedure TFrameChat.RunRequest(const Work: TFunc<TObject>; const Complete: TProc<TObject>; const Retry: TProc; const Cancel: TProc; const OnFailure: TProc<string>);
+begin
+  if FIsTyping or not FLifetimeState.Active then
+    Exit;
+
   SetTyping(True);
   ScrollDown;
   LastRequest := nil;
+  FCancelRequest := Cancel;
+  var KeepAlive := FLifetime;
+  var Life := FLifetimeState;
   TTask.Run(
     procedure
     begin
+      var Response: TObject := nil;
+      var ErrorText := '';
       try
-        var Funcs := GetFuncs;
-        var Completions := API.Chat.Create(
-          procedure(Params: TChatParams)
-          begin
-            if not Model.IsEmpty then
-              Params.Model(Model);
-            if PresencePenalty <> 0 then
-              Params.PresencePenalty(PresencePenalty);
-            if FrequencyPenalty <> 0 then
-              Params.FrequencyPenalty(FrequencyPenalty);
-            Params.Messages(FBuffer.ToArray);
-            if FBuffer.MaxTokensForQuery <> 0 then
-              Params.MaxTokens(FBuffer.MaxTokensForQuery);
-            Params.Temperature(Temperature);
-            if Length(Funcs) > 0 then
-            begin
-              Params.Tools(CreateTools(Funcs));
-              Params.ToolChoice(TChatToolChoiceParam.Auto);
-            end;
-            Params.User(FChatId);
-          end);
-        TThread.Queue(nil,
-          procedure
-          begin
-            AppendMessages(Completions);
-          end);
+        Response := Work();
       except
-        on E: OpenAIException do
-        begin
-          ShowError(E.Message);
-          LastRequest :=
-            procedure
-            begin
-              RequestFunc(FuncResult);
-            end;
-        end;
         on E: Exception do
         begin
-          ShowError(E.Message);
-          LastRequest :=
-            procedure
-            begin
-              RequestFunc(FuncResult);
-            end;
+          ErrorText := E.Message;
+          if E is ENetHTTPClientException then
+            ErrorText := ErrorText + sLineBreak + ErrorHintTimeout;
         end;
       end;
-      TThread.Queue(nil,
+
+      TThread.ForceQueue(nil,
         procedure
         begin
-          SetTyping(False);
+          try
+            if (KeepAlive = nil) or not Life.Active then
+              Exit;
+            FCancelRequest := nil;
+            SetTyping(False);
+            if not ErrorText.IsEmpty then
+            begin
+              if Assigned(OnFailure) then
+                OnFailure(ErrorText)
+              else
+              begin
+                ShowError(ErrorText);
+                LastRequest := Retry;
+              end;
+            end
+            else if Response <> nil then
+              Complete(Response);
+          finally
+            Response.Free;
+          end;
         end);
-    end, FPool);
+    end);
+end;
+
+procedure TFrameChat.InvalidateRequests;
+begin
+  if TimerStream <> nil then
+    TimerStream.Enabled := False;
+  FStreamText := nil;
+  if FLifetimeState <> nil then
+    FLifetimeState.Active := False;
+  if Assigned(FCancelRequest) then
+    FCancelRequest();
+  FCancelRequest := nil;
+end;
+
+function TFrameChat.SendingBlocked: Boolean;
+begin
+  Result := FIsTyping or (Length(FPendingCalls) > 0);
+end;
+
+procedure MergeToolDelta(Message: TChatMessage; const Delta: TChatToolCall);
+begin
+  var Calls := Message.ToolCalls;
+  var Index := 0;
+  while (Index < Length(Calls)) and (Calls[Index].Index < Delta.Index) do
+    Inc(Index);
+  if (Index = Length(Calls)) or (Calls[Index].Index <> Delta.Index) then
+  begin
+    SetLength(Calls, Length(Calls) + 1);
+    for var I := High(Calls) downto Index + 1 do
+      Calls[I] := Calls[I - 1];
+    Calls[Index] := TChatToolCall.Create;
+    Calls[Index].Index := Delta.Index;
+    Message.ToolCalls := Calls;
+  end;
+
+  var Call := Calls[Index];
+  Call.Id := Call.Id + Delta.Id;
+  if not Delta.&Type.IsEmpty then
+    Call.&Type := Delta.&Type;
+  if Delta.&Function <> nil then
+  begin
+    if Call.&Function = nil then
+      Call.&Function := TChatFunctionCall.Create;
+    Call.&Function.Name := Call.&Function.Name + Delta.&Function.Name;
+    Call.&Function.Arguments := Call.&Function.Arguments + Delta.&Function.Arguments;
+  end;
+end;
+
+procedure MergeChatDelta(Message, Delta: TChatMessage);
+begin
+  if Delta.FunctionCall <> nil then
+  begin
+    if Message.FunctionCall = nil then
+      Message.FunctionCall := TChatFunctionCall.Create;
+    Message.FunctionCall.Name := Message.FunctionCall.Name + Delta.FunctionCall.Name;
+    Message.FunctionCall.Arguments := Message.FunctionCall.Arguments + Delta.FunctionCall.Arguments;
+  end;
+  for var Tool in Delta.ToolCalls do
+    if Tool <> nil then
+      MergeToolDelta(Message, Tool);
+end;
+
+procedure TFrameChat.FlushPromptText;
+begin
+  if FStreamText = nil then
+    Exit;
+  var Delta := FStreamText.Take;
+  if Delta.IsEmpty then
+    Exit;
+
+  var Follow := IsFollowingChat;
+  if FStreamMessage = nil then
+  begin
+    TimerTyping.Enabled := False;
+    LayoutTyping.Visible := False;
+    FStreamMessage := NewMessage('', TMessageKind.Assistant, False, False, True);
+  end;
+  FStreamMessage.AppendStreamText(Delta);
+  if Follow then
+    ScrollDown;
+end;
+
+procedure TFrameChat.TimerStreamTimer(Sender: TObject);
+begin
+  FlushPromptText;
+end;
+
+procedure TFrameChat.FinishPrompt(Choice: TChatChoice; const ErrorText: string);
+begin
+  TimerStream.Enabled := False;
+  if ErrorText.IsEmpty then
+    FlushPromptText;
+  var Frame := FStreamMessage;
+  var Follow := IsFollowingChat;
+  FStreamMessage := nil;
+  FStreamText := nil;
+
+  var Failure := ErrorText;
+  if Failure.IsEmpty and (Frame = nil) and (Choice.Message.FunctionCall = nil) and
+    (Length(Choice.Message.ToolCalls) = 0) and
+    not (Choice.FinishReason in [TFinishReason.ToolCalls, TFinishReason.FunctionCall]) then
+    Failure := 'The provider returned no chat text.';
+
+  if not Failure.IsEmpty then
+  begin
+    if Frame = nil then
+      ShowError(Failure)
+    else
+    begin
+      Frame.MessageRole := TMessageKind.Error;
+      Frame.IsError := True;
+      Frame.FinishStreamText(Failure);
+    end;
+    LastRequest := RequestPrompt;
+    if Follow then
+      ScrollDown;
+    Exit;
+  end;
+
+  var Message := Choice.Message;
+  var Legacy := (Choice.FinishReason = TFinishReason.FunctionCall) or
+    ((Message.FunctionCall <> nil) and (Length(Message.ToolCalls) = 0));
+  var HasTools := Legacy or (Length(Message.ToolCalls) > 0) or (Choice.FinishReason = TFinishReason.ToolCalls);
+  var ToolsComplete := HasTools and not (Choice.FinishReason in [TFinishReason.Length, TFinishReason.ContentFilter]);
+  if Frame <> nil then
+  begin
+    Message.Content := Frame.Text;
+    Frame.FinishStreamText(Message.Content);
+    if not ToolsComplete then
+      FBuffer.New(TMessageRole.Assistant, Message.Content, Frame.Id);
+    DoOnUpdateChatItems;
+  end;
+  if ToolsComplete then
+    OfferTools(Message, Legacy)
+  else if HasTools then
+    ShowError('The provider returned an incomplete function call.');
+  if Follow then
+    ScrollDown;
 end;
 
 procedure TFrameChat.RequestPrompt;
 begin
-  SetTyping(True);
-  ScrollDown;
-  LastRequest := nil;
-  TTask.Run(
-    procedure
+  if SendingBlocked or not FLifetimeState.Active then
+    Exit;
+  var Client := RequestAPI;
+  var Messages := FBuffer.ToArray;
+  var Files: TArray<TChatAttachments>;
+  SetLength(Files, Length(Messages));
+  for var Index := 0 to High(Messages) do
+    FMessageAttachments.TryGetValue(Messages[Index].Tag, Files[Index]);
+  var Folder := AttachmentsFolder;
+  var Funcs := GetFuncs;
+  var ChatKey := FChatId;
+  var SelectedModel := Model;
+  if SelectedModel.IsEmpty then
+    SelectedModel := 'gpt-3.5-turbo';
+  var Presence := PresencePenalty;
+  var Frequency := FrequencyPenalty;
+  var Heat := Temperature;
+  var Sampling := TopP;
+  var OutputLimit := MaxTokensQuery;
+  var Cancellation: IRequestCancellation := TRequestCancellation.Create;
+  var Progress: IChatStreamText := TChatStreamText.Create;
+  FStreamFollowPosition := -1;
+  FStreamText := Progress;
+  TimerStream.Enabled := True;
+  RunRequest(
+    function: TObject
     begin
+      var Reply := TChatChoice.Create;
       try
-        var Funcs := GetFuncs;
-        var Completions := API.Chat.Create(
+        Reply.Message := TChatMessage.Create;
+        Reply.FinishReason := TFinishReason.Null;
+        Client.API.Cancellation := Cancellation;
+        if not Client.Chat.CreateStream(
           procedure(Params: TChatParams)
           begin
-            if not Model.IsEmpty then
-              Params.Model(Model);
-            if PresencePenalty <> 0 then
-              Params.PresencePenalty(PresencePenalty);
-            if FrequencyPenalty <> 0 then
-              Params.FrequencyPenalty(FrequencyPenalty);
-            Params.Messages(FBuffer.ToArray);
-            if FBuffer.MaxTokensForQuery <> 0 then
-              Params.MaxTokens(FBuffer.MaxTokensForQuery);
-            if Temperature <> 1 then
-              Params.Temperature(Temperature);
+            Params.Model(SelectedModel);
+            Params.Delete('reasoning_effort');
+            AddChatAttachments(Params, Messages, Files, Folder);
+            if Presence <> 0 then
+              Params.PresencePenalty(Presence);
+            if Frequency <> 0 then
+              Params.FrequencyPenalty(Frequency);
+            if OutputLimit > 0 then
+              Params.MaxCompletionTokens(OutputLimit);
+            if Heat <> 1 then
+              Params.Temperature(Heat);
+            if (Sampling >= 0) and (Sampling < 1) then
+              Params.TopP(Sampling);
             if Length(Funcs) > 0 then
             begin
               Params.Tools(CreateTools(Funcs));
               Params.ToolChoice(TChatToolChoiceParam.Auto);
             end;
-            Params.User(FChatId);
-          end);
-        TThread.Queue(nil,
-          procedure
+            Params.User(ChatKey);
+          end,
+          procedure(var Chunk: TChat; IsDone: Boolean; var Cancel: Boolean)
           begin
-            AppendMessages(Completions);
-          end);
-      except
-        on E: OpenAIException do
-        begin
-          ShowError(E.Message);
-          LastRequest := RequestPrompt;
-        end;
-        on E: Exception do
-        begin
-          if E is ENetHTTPClientException then
-            E.Message := E.Message + #13#10 + ErrorHintTimeout;
-          ShowError(E.Message);
-
-          LastRequest := RequestPrompt;
-        end;
+            if IsDone or (Chunk = nil) then
+              Exit;
+            for var Choice in Chunk.Choices do
+              if (Choice <> nil) and (Choice.Index = 0) then
+              begin
+                if Choice.FinishReason <> TFinishReason.Null then
+                  Reply.FinishReason := Choice.FinishReason;
+                var Delta := Choice.Delta;
+                if Delta = nil then
+                  Delta := Choice.Message;
+                if Delta <> nil then
+                begin
+                  Progress.Append(Delta.Content);
+                  Progress.Append(Delta.Refusal);
+                  MergeChatDelta(Reply.Message, Delta);
+                end;
+              end;
+          end) then
+          raise Exception.Create('The response stream was interrupted.');
+        Result := Reply;
+        Reply := nil;
+      finally
+        Reply.Free;
       end;
-      TThread.Queue(nil,
-        procedure
-        begin
-          SetTyping(False);
-        end);
-    end, FPool);
+    end,
+    procedure(Response: TObject)
+    begin
+      FinishPrompt(TChatChoice(Response), '');
+    end,
+        nil,
+    procedure
+    begin
+      Cancellation.Cancel;
+    end,
+    procedure(ErrorText: string)
+    begin
+      FinishPrompt(nil, ErrorText);
+    end);
 end;
 
 procedure TFrameChat.ButtonScrollDownClick(Sender: TObject);
 begin
-  ScrollDown(True);
+  ScrollDown(FStreamText = nil);
 end;
 
 procedure TFrameChat.StopRecording;
@@ -1088,7 +1670,7 @@ begin
       Exit;
     end;
   end;
-  if MemoQuery.Text.IsEmpty and FAudioRecord.IsAvailableDevice then
+  if MemoQuery.Text.IsEmpty and (Length(FDraftAttachments) = 0) and FAudioRecord.IsAvailableDevice then
     StartRecording
   else
     SendText;
@@ -1132,10 +1714,15 @@ begin
   FAudioRecord := TAudioRecord.Create(Self);
   FAudioRecord.OnStartRecord := FOnStartRecord;
   FBuffer := TChatHistory.Create;
+  FMessageAttachments := TDictionary<string, TChatAttachments>.Create;
+  FBuffer.OnCalcContentTokens := EstimateTokens;
   FBuffer.MaxTokensForQuery := MAX_TOKENS;
   FBuffer.MaxTokensOfModel := MODEL_TOKENS_LIMIT;
-  FBuffer.AutoTrim := True;
-  FPool := TThreadPool.Create;
+  FBuffer.AutoTrim := False;
+  FLifetimeState := TChatLifetime.Create;
+  FLifetime := FLifetimeState;
+  FLifetimeState.Active := True;
+  TopP := 1;
   Temperature := 0.2;
   Name := '';
   VertScrollBoxChat.AniCalculations.Animation := True;
@@ -1168,15 +1755,40 @@ end;
 
 destructor TFrameChat.Destroy;
 begin
+  InvalidateRequests;
   FMenuItem := nil;
-  FPool.Free;
+  FMessageAttachments.Free;
   FBuffer.Free;
   inherited;
+end;
+
+procedure TFrameChat.Release;
+begin
+  InvalidateRequests;
+  if (Root <> nil) and (Root.Captured <> nil) and IsChild(Root.Captured.GetObject) then
+    Root.Captured := nil;
+  FOnChanged := nil;
+  FOnTitleChanged := nil;
+  FOnNeedFuncList := nil;
+  inherited;
+end;
+
+procedure TFrameChat.EstimateTokens(Sender: TObject; const Content: string; var TokenCount: Int64);
+begin
+  // An estimate for an explicitly configured context limit.
+  TokenCount := (TEncoding.UTF8.GetByteCount(Content) + 3) div 4 + 4;
+end;
+
+procedure TFrameChat.MarkChanged;
+begin
+  if not FLoading and Assigned(FOnChanged) then
+    FOnChanged(Self);
 end;
 
 procedure TFrameChat.DoOnUpdateChatItems;
 begin
   ButtonContinue.Visible := FBuffer.Count > 0;
+  MarkChanged;
 end;
 
 procedure TFrameChat.FlowLayoutWelcomeResize(Sender: TObject);
@@ -1220,7 +1832,7 @@ end;
 
 procedure TFrameChat.LayoutSendResize(Sender: TObject);
 begin
-  LayoutQuery.Width := Min(768, LayoutSend.Width - 48);
+  LayoutQuery.Width := EnsureRange(LayoutSend.Width - 48, 0, 768);
   VertScrollBoxChat.Padding.Bottom := LayoutSend.Height + LayoutButtom.Height + 20;
 end;
 
@@ -1236,37 +1848,38 @@ end;
 
 procedure TFrameChat.MemoQueryChange(Sender: TObject);
 begin
-  LabelSendTip.Visible := MemoQuery.Text.IsEmpty;
-  var H: Single := 0;
-  if not LabelSendTip.Visible then
-    H := H + Round(MemoQuery.ContentBounds.Height)
-  else
-    H := H + 21;
-  //LayoutAudioRecording
-  //LayoutSend.Height := Max(LayoutSend.TagFloat, Min(H, 400));
+  if FUpdatingComposer then
+    Exit;
+  FUpdatingComposer := True;
+  try
+    if Sender = MemoQuery then
+      MarkChanged;
+    LabelSendTip.Visible := MemoQuery.Text.IsEmpty;
 
-  var MaxMemoH := Min(H, 400 - (LayoutSend.Padding.Top + LayoutSend.Padding.Bottom + LayoutQuery.Padding.Top + LayoutQuery.Padding.Bottom));
-  MemoQuery.Height := Max(26, MaxMemoH);
-  H := H + LayoutSend.Padding.Top + LayoutSend.Padding.Bottom + LayoutQuery.Padding.Top + LayoutQuery.Padding.Bottom;
-  TAnimator.DetachPropertyAnimation(LayoutSend, 'Height');
-  if LayoutAttachments.Visible then
-    H := H + LayoutAttachments.Height;
-  TAnimator.AnimateFloat(LayoutSend, 'Height', Max(LayoutSend.TagFloat, Min(H, 400)), 0.1);
-  MemoQuery.ShowScrollBars := H > 400;
+    var FixedHeight := LayoutSend.Padding.Top + LayoutSend.Padding.Bottom +
+      LayoutQuery.Padding.Top + LayoutQuery.Padding.Bottom + MemoQuery.Margins.Top + MemoQuery.Margins.Bottom;
+    if LayoutAttachments.Visible then
+      FixedHeight := FixedHeight + LayoutAttachments.Height + LayoutAttachments.Margins.Top + LayoutAttachments.Margins.Bottom;
+    var TextHeight: Single := 26;
+    if not LabelSendTip.Visible then
+      TextHeight := Max(TextHeight, Ceil(MemoQuery.ContentBounds.Height));
+    var MaxMemoHeight := Max(Single(26), 400 - FixedHeight);
+    MemoQuery.Height := Min(TextHeight, MaxMemoHeight);
+    LayoutSend.Height := Max(LayoutSend.TagFloat, FixedHeight + MemoQuery.Height);
+    MemoQuery.ShowScrollBars := TextHeight > MaxMemoHeight;
 
-  {$IFDEF MOBILE}
-  if LabelSendTip.Visible then
-  begin
-    LayoutChatSettings.Visible := True;
-    RectangleMemoBG.Margins.Left := 15;
-  end
-  else
-  begin
-    LayoutChatSettings.Visible := False;
-    RectangleMemoBG.Margins.Left := -11;
+    {$IFDEF MOBILE}
+    LayoutChatSettings.Visible := LabelSendTip.Visible;
+    if LabelSendTip.Visible then
+      RectangleMemoBG.Margins.Left := 15
+    else
+      RectangleMemoBG.Margins.Left := -11;
+    {$ENDIF}
+
+    UpdateSendControls;
+  finally
+    FUpdatingComposer := False;
   end;
-  {$ENDIF}
-  UpdateSendControls;
 end;
 
 procedure TFrameChat.MemoQueryEnter(Sender: TObject);
@@ -1276,9 +1889,12 @@ end;
 
 procedure TFrameChat.UpdateSendControls;
 begin
-  PathAudio.Visible := FAudioRecord.IsAvailableDevice and LabelSendTip.Visible;
+  var HasAttachments := Length(FDraftAttachments) > 0;
+  PathAudio.Visible := FAudioRecord.IsAvailableDevice and LabelSendTip.Visible and not HasAttachments;
   PathSend.Visible := not PathAudio.Visible;
-  ButtonAudio.Visible := MemoQuery.Text.IsEmpty;
+  ButtonAudio.Visible := MemoQuery.Text.IsEmpty and not HasAttachments;
+  ButtonAttachFiles.Visible := not IsImageMode;
+  ButtonImage.Enabled := not HasAttachments;
   ButtonAudio.Position.X := 0;
   var i := 0;
   for var Control in LayoutSendCommons.Controls do
@@ -1324,7 +1940,10 @@ end;
 procedure TFrameChat.VertScrollBoxChatViewportPositionChange(Sender: TObject; const OldViewportPosition, NewViewportPosition: TPointF; const ContentSizeChanged: Boolean);
 begin
   VertScrollBoxChat.FViewPositionY := NewViewportPosition.Y;
-  LayoutScrollDown.Visible := NewViewportPosition.Y < VertScrollBoxChat.ContentBounds.Height - VertScrollBoxChat.Height - 100;
+  LayoutScrollDown.Visible := NewViewportPosition.Y < BottomScrollPosition - 100;
+  if (FStreamText <> nil) and
+    not SameValue(NewViewportPosition.Y, FStreamFollowPosition, 2) then
+    FStreamFollowPosition := -1;
 end;
 
 procedure TFrameChat.ChatToUp;
@@ -1335,18 +1954,26 @@ begin
   FMenuItem.IsSelected := True;
 end;
 
-function TFrameChat.NewMessage(const Text: string; Role: TMessageKind; UseBuffer: Boolean; IsAudio: Boolean): TFrameMessage;
+function TFrameChat.NewMessage(const Text: string; Role: TMessageKind; UseBuffer: Boolean; IsAudio, Streaming: Boolean; const Files: TChatAttachments): TFrameMessage;
 begin
   ChatToUp;
   if (Role = TMessageKind.User) and IsFirstMessage then
   begin
     IsFirstMessage := False;
-    Title := Text;
+    if Text.IsEmpty and (Length(Files) > 0) then
+      Title := Files[0].Name
+    else
+      Title := Text;
   end;
 
   var AppendText := Text;
   var MessageTag := TGUID.NewGuid.ToString;
-  if UseBuffer then
+  if (Role = TMessageKind.User) and (Length(Files) > 0) then
+  begin
+    FMessageAttachments.Add(MessageTag, Files);
+    FBuffer.New(TMessageRole.User, AppendText, MessageTag);
+  end
+  else if UseBuffer then
   begin
     if Role = TMessageKind.User then
     begin
@@ -1388,12 +2015,17 @@ begin
   Result.MessageRole := Role;
   Result.IsAudio := IsAudio;
   Result.Text := AppendText;
+  if Length(Files) > 0 then
+    Result.AttachmentNames := AttachmentNames(Files);
   Result.OnDelete := FOnMessageDelete;
   Result.OnTextUpdated := FOnMessageTextUpdated;
   Result.SetMode(FMode);
   Result.UpdateContentSize;
-  Result.StartAnimate;
-  DoOnUpdateChatItems;
+  if not Streaming then
+  begin
+    Result.StartAnimate;
+    DoOnUpdateChatItems;
+  end;
 end;
 
 procedure TFrameChat.SetAPI(const Value: IOpenAI);
@@ -1404,6 +2036,7 @@ end;
 procedure TFrameChat.SetAutoExecFuncs(const Value: Boolean);
 begin
   FAutoExecFuncs := Value;
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetChatId(const Value: string);
@@ -1414,11 +2047,14 @@ end;
 procedure TFrameChat.SetFrequencyPenalty(const Value: Single);
 begin
   FFrequencyPenalty := Value;
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetIsImageMode(const Value: Boolean);
 begin
-  FIsImageMode := Value;
+  FIsImageMode := Value and (Length(FDraftAttachments) = 0);
+  MarkChanged;
+  UpdateSendControls;
   if FIsImageMode then
   begin
     PathImage.Fill.Color := $FFDDDDE4;
@@ -1441,12 +2077,15 @@ procedure TFrameChat.SetMaxTokens(const Value: Integer);
 begin
   FMaxTokens := Value;
   FBuffer.MaxTokensOfModel := FMaxTokens;
+  FBuffer.AutoTrim := FMaxTokens > 0;
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetMaxTokensQuery(const Value: Integer);
 begin
   FMaxTokensQuery := Value;
   FBuffer.MaxTokensForQuery := FMaxTokensQuery;
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetMenuItem(const Value: TListBoxItem);
@@ -1517,12 +2156,14 @@ begin
         ButtonExportImport.Width := 165;
       end;
   end;
+  MemoQueryChange(nil);
   FlowLayoutWelcomeResize(nil);
 end;
 
 procedure TFrameChat.SetModel(const Value: string);
 begin
   FModel := Value;
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetOnNeedFuncList(const Value: TOnNeedFuncList);
@@ -1538,11 +2179,13 @@ end;
 procedure TFrameChat.SetPresencePenalty(const Value: Single);
 begin
   FPresencePenalty := Value;
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetTemperature(const Value: Single);
 begin
   FTemperature := Value;
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetTitle(const Value: string);
@@ -1550,11 +2193,13 @@ begin
   FTitle := Value.Replace(#10, '').Replace(#13, '').Replace('&', '').Substring(0, 50);
   if Assigned(FOnTitleChanged) then
     FOnTitleChanged(Self);
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetTopP(const Value: Single);
 begin
   FTopP := Value;
+  MarkChanged;
 end;
 
 procedure TFrameChat.SetTyping(const Value: Boolean);
@@ -1579,6 +2224,7 @@ end;
 procedure TFrameChat.SetUseFunctions(const Value: Boolean);
 begin
   FUseFunctions := Value;
+  MarkChanged;
 end;
 
 procedure TFrameChat.TimerCheckRecordingTimer(Sender: TObject);

@@ -3,11 +3,10 @@
 interface
 
 uses
-  System.SysUtils, System.Types, System.UITypes, System.Classes, System.Variants,
-  FMX.Types, FMX.Graphics, FMX.Controls, FMX.Forms, FMX.Dialogs, FMX.StdCtrls,
-  FMX.Objects, FMX.Memo.Types, FMX.Layouts, FMX.Controls.Presentation,
-  FMX.ScrollBox, FMX.Memo, System.Generics.Collections, FMX.BehaviorManager,
-  ChatGPT.FrameImage, ChatGPT.Classes, FMX.Menus, OpenAI.Chat, System.JSON;
+  System.SysUtils, System.Types, System.UITypes, System.Classes, System.JSON,
+  FMX.Types, FMX.Graphics, FMX.Controls, FMX.Forms, FMX.StdCtrls, FMX.Objects,
+  FMX.Layouts, FMX.Menus, Markdown4D.Fmx.Viewer, ChatGPT.Classes,
+  FMX.Controls.Presentation;
 
 {$SCOPEDENUMS ON}
 
@@ -21,6 +20,8 @@ type
     Path2: TPath;
     LayoutContent: TLayout;
     LayoutContentText: TLayout;
+    LayoutMarkdown: TLayout;
+    LayoutSvgPreviews: TLayout;
     LayoutAudio: TLayout;
     RectangleAudio: TRectangle;
     Path3: TPath;
@@ -65,9 +66,12 @@ type
     procedure MenuItemEditClick(Sender: TObject);
   private
     FText: string;
+    FAttachmentNames: TArray<string>;
+    FMarkdownViewer: TMarkdownViewer;
     FIsError: Boolean;
     FIsAudio: Boolean;
     FImages: TArray<string>;
+    FAllowImageDownloads: Boolean;
     FId: string;
     FMode: TWindowMode;
     FOnDelete: TNotifyEvent;
@@ -78,16 +82,18 @@ type
     FFuncState: TMessageFuncState;
     FOnTextUpdated: TOnTextUpdated;
     procedure SetText(const Value: string);
+    procedure RenderText;
+    procedure SetAttachmentNames(const Value: TArray<string>);
     procedure SetIsError(const Value: Boolean);
-    procedure ParseText(const Value: string);
     procedure SetIsAudio(const Value: Boolean);
-    procedure BuildContent(Parts: TList<TPart>);
     procedure SetImages(const Value: TArray<string>);
     procedure SetId(const Value: string);
-    procedure FOnTextWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+    procedure MarkdownMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+    procedure MarkdownLinkClick(const Sender: TObject; const Url: string);
+    procedure MarkdownResolveImage(const Sender: TObject; const Url: string; const Bitmap: TBitmap; var Handled: Boolean);
+    procedure UpdateMarkdownColor;
+    procedure UpdateSvgPreviews;
     procedure UpdateMode;
-    procedure CreateCodePart(Part: TPart);
-    procedure CreatePartText(Part: TPart);
     procedure SetOnDelete(const Value: TNotifyEvent);
     procedure UpdateMessageRole;
     procedure SetMessageRole(const Value: TMessageKind);
@@ -99,10 +105,14 @@ type
     procedure UpdateBufferText(const Id, Text: string);
     procedure SetOnTextUpdated(const Value: TOnTextUpdated);
   public
+    procedure AppendStreamText(const Delta: string);
+    procedure FinishStreamText(const Value: string);
     procedure UpdateContentSize;
     property Id: string read FId write SetId;
     property Text: string read FText write SetText;
+    property AttachmentNames: TArray<string> read FAttachmentNames write SetAttachmentNames;
     property Images: TArray<string> read FImages write SetImages;
+    property AllowImageDownloads: Boolean read FAllowImageDownloads write FAllowImageDownloads;
     property IsAudio: Boolean read FIsAudio write SetIsAudio;
     property IsError: Boolean read FIsError write SetIsError;
     property MessageRole: TMessageKind read FMessageRole write SetMessageRole;
@@ -129,20 +139,63 @@ const
 implementation
 
 uses
-  System.Math, FMX.Platform, FMX.Memo.Style, FMX.Ani, ChatGPT.FrameCode,
-  ChatGPT.FrameSVG, ChatGPT.FramePlainText, ChatGPT.FrameUIMessage,
+  System.Math, System.RegularExpressions, FMX.Platform, FMX.Ani,
+  Markdown4D.Theme, ChatGPT.FrameImage, ChatGPT.FrameSVG, ChatGPT.FrameUIMessage,
   ChatGPT.TextEditor, ChatGPT.Manager;
 
 {$R *.fmx}
 
+type
+  TChatMarkdownViewer = class(TMarkdownViewer)
+  private
+    FResizeQueued: Boolean;
+    procedure UpdateMessageHeight;
+  protected
+    procedure DoExit; override;
+    procedure Paint; override;
+  public
+    destructor Destroy; override;
+  end;
+
+destructor TChatMarkdownViewer.Destroy;
+begin
+  TThread.RemoveQueuedEvents(UpdateMessageHeight);
+  inherited;
+end;
+
+procedure TChatMarkdownViewer.DoExit;
+begin
+  ClearSelection;
+  inherited;
+end;
+
+procedure TChatMarkdownViewer.Paint;
+begin
+  inherited;
+  // The viewer can finish reflow after Resize or after opening a disclosure.
+  if not FResizeQueued and (Height <> ContentHeight) then
+  begin
+    FResizeQueued := True;
+    TThread.ForceQueue(nil, UpdateMessageHeight);
+  end;
+end;
+
+procedure TChatMarkdownViewer.UpdateMessageHeight;
+begin
+  FResizeQueued := False;
+  TFrameMessage(Owner).UpdateContentSize;
+end;
+
 procedure TFrameMessage.UpdateContentSize;
 begin
-  //Flow
-  if FlowLayoutImages.Visible then
+  if (FMarkdownViewer <> nil) and LayoutMarkdown.Visible then
+    LayoutMarkdown.Height := FMarkdownViewer.ContentHeight;
+
+  if FlowLayoutImages.Visible and (FlowLayoutImages.ControlsCount > 0) then
   begin
     var ItemW := Min(256, Max(Trunc(FlowLayoutImages.Width / FlowLayoutImages.ControlsCount), 48));
     if ItemW = 48 then
-      ItemW := Trunc(FlowLayoutImages.Width / Trunc(FlowLayoutImages.Width / 48));
+      ItemW := Trunc(FlowLayoutImages.Width / Max(1, Trunc(FlowLayoutImages.Width / 48)));
     var FH: Single := 0;
     for var Control in FlowLayoutImages.Controls do
     begin
@@ -238,8 +291,16 @@ end;
 
 procedure TFrameMessage.ButtonDeleteClick(Sender: TObject);
 begin
+  if not MenuItemDelete.Enabled then
+    Exit;
   if Assigned(FOnDelete) then
     FOnDelete(Self);
+
+  if (Root <> nil) and (Root.Captured <> nil) and IsChild(Root.Captured.GetObject) then
+    Root.Captured := nil;
+  FMarkdownViewer.OnLinkClick := nil;
+  FMarkdownViewer.OnMouseWheel := nil;
+  FMarkdownViewer.OnResolveImage := nil;
   Release;
 end;
 
@@ -253,6 +314,20 @@ begin
   MenuItemEdit.Enabled := False;
   ButtonEditCompact.Enabled := False;
   LayoutFunc.Visible := False;
+
+  FMarkdownViewer := TChatMarkdownViewer.Create(Self);
+  FMarkdownViewer.Name := 'ChatMarkdownViewerContent';
+  FMarkdownViewer.Align := TAlignLayout.Client;
+  FMarkdownViewer.Parent := LayoutMarkdown;
+  FMarkdownViewer.ThemePreset := TMarkdownThemePreset.Dark;
+  FMarkdownViewer.Theme.BackgroundColor := TAlphaColorRec.Null;
+  FMarkdownViewer.Theme.ContentPadding := 0;
+  FMarkdownViewer.AutoScroll := False;
+  FMarkdownViewer.Images.AllowRemote := False;
+  FMarkdownViewer.OnResolveImage := MarkdownResolveImage;
+  FMarkdownViewer.OnLinkClick := MarkdownLinkClick;
+  FMarkdownViewer.OnMouseWheel := MarkdownMouseWheel;
+  UpdateMarkdownColor;
 end;
 
 procedure TFrameMessage.StartAnimate;
@@ -270,6 +345,14 @@ begin
     Result.AddPair('id', FId);
     Result.AddPair('role', FMessageRole.ToString);
     Result.AddPair('content', FText);
+    Result.AddPair('is_audio', FIsAudio);
+    if Length(FAttachmentNames) > 0 then
+    begin
+      var Names := TJSONArray.Create;
+      Result.AddPair('attachment_names', Names);
+      for var Name in FAttachmentNames do
+        Names.Add(Name);
+    end;
     if Length(FImages) > 0 then
     begin
       var JImages := TJSONArray.Create;
@@ -281,26 +364,48 @@ begin
     Result.AddPair('func_args', FFuncArgs);
     Result.AddPair('func_state', Ord(FFuncState));
   except
-    //
+    Result.Free;
+    raise;
   end;
 end;
 
-procedure TFrameMessage.FOnTextWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+procedure TFrameMessage.MarkdownLinkClick(const Sender: TObject; const Url: string);
 begin
-  if ssTouch in Shift then
+  if Url.StartsWith('https://', True) or Url.StartsWith('http://', True) then
+    OpenUrl(Url);
+end;
+
+procedure TFrameMessage.MarkdownResolveImage(const Sender: TObject; const Url: string; const Bitmap: TBitmap; var Handled: Boolean);
+begin
+  // Chat markdown is untrusted. Images from the generation API use the gallery.
+  Handled := True;
+end;
+
+procedure TFrameMessage.MarkdownMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+var
+  ParentObject: TFmxObject;
+begin
+  if (Root = nil) or (Root.Captured <> IControl(FMarkdownViewer)) then
+    Exit;
+
+  ParentObject := Parent;
+  while (ParentObject <> nil) and not (ParentObject is TCustomScrollBox) do
+    ParentObject := ParentObject.Parent;
+  if ParentObject is TCustomScrollBox then
   begin
-    if ParentControl.ParentControl is TCustomScrollBox then
-      TCustomScrollBox(ParentControl.ParentControl).ViewportPosition :=
-        TPointF.Create(TCustomScrollBox(ParentControl.ParentControl).ViewportPosition.X,
-        TCustomScrollBox(ParentControl.ParentControl).ViewportPosition.Y + WheelDelta);
-  end
-  else if ParentControl.ParentControl is TCustomScrollBox then
-    TCustomScrollBox(ParentControl.ParentControl).AniCalculations.MouseWheel(0, -WheelDelta);
+    var ScrollBox := TCustomScrollBox(ParentObject);
+    if ssTouch in Shift then
+      ScrollBox.ViewportPosition := ScrollBox.ViewportPosition + PointF(0, WheelDelta)
+    else
+      ScrollBox.AniCalculations.MouseWheel(0, -WheelDelta);
+    Handled := True;
+  end;
 end;
 
 procedure TFrameMessage.FrameResize(Sender: TObject);
 begin
-  LayoutContent.Width := Min(Width - (LayoutClient.Padding.Left + LayoutClient.Padding.Right), MaxMessageWidth);
+  LayoutContent.Width := EnsureRange(Width - LayoutClient.Padding.Left - LayoutClient.Padding.Right,
+    0, MaxMessageWidth);
   UpdateContentSize;
 end;
 
@@ -312,6 +417,8 @@ end;
 
 procedure TFrameMessage.MenuItemEditClick(Sender: TObject);
 begin
+  if not MenuItemEdit.Enabled then
+    Exit;
   Manager.OverlayContainer.BringToFront;
   TFrameTextEditor.Execute(Manager.OverlayContainer,
     procedure(Frame: TFrameTextEditor)
@@ -364,11 +471,20 @@ begin
   FlowLayoutImages.BeginUpdate;
   try
     while FlowLayoutImages.ControlsCount > 0 do
-      FlowLayoutImages.Controls[0].Free;
+    begin
+      var ImageFrame := TFrameImage(FlowLayoutImages.Controls[0]);
+      if (Root <> nil) and (Root.Captured <> nil) and ImageFrame.IsChild(Root.Captured.GetObject) then
+        Root.Captured := nil;
+      ImageFrame.RectangleImage.OnClick := nil;
+      ImageFrame.RectangleImage.OnPaint := nil;
+      ImageFrame.MenuItemCopy.OnClick := nil;
+      ImageFrame.Release;
+    end;
     for var Item in FImages do
     begin
       var Frame := TFrameImage.Create(FlowLayoutImages);
       Frame.Parent := FlowLayoutImages;
+      Frame.AllowDownload := FAllowImageDownloads;
       Frame.Image := Item;
     end;
   finally
@@ -388,10 +504,7 @@ end;
 procedure TFrameMessage.SetIsError(const Value: Boolean);
 begin
   FIsError := Value;
-  for var Control in LayoutContentText.Controls do
-    if Control is TFrameText then
-      TFrameText(Control).MemoText.FontColor := $FFEF4444;
-  UpdateMessageRole;
+  UpdateMarkdownColor;
 end;
 
 procedure TFrameMessage.SetMessageRole(const Value: TMessageKind);
@@ -404,6 +517,7 @@ procedure TFrameMessage.SetMode(const Value: TWindowMode);
 begin
   FMode := Value;
   UpdateMode;
+  UpdateContentSize;
 end;
 
 procedure TFrameMessage.SetOnDelete(const Value: TNotifyEvent);
@@ -421,115 +535,24 @@ begin
   FOnTextUpdated := Value;
 end;
 
-procedure TFrameMessage.ParseText(const Value: string);
-
-  function CreatePart(AType: TPartType; AContent: string): TPart;
-  begin
-    Result.PartType := AType;
-    if (AType = TPartType.Code) and (not (AContent.StartsWith(#13) or AContent.StartsWith(' '))) then
-    begin
-      var Len := AContent.IndexOfAny([#13, #10, ' ']);
-      if Len >= 0 then
-      begin
-        Result.Language := AContent.Substring(0, Len);
-        Result.Content := AContent.Remove(0, Len).Trim([#13, #10, ' ']);
-      end
-      else
-        Result.Content := AContent.Trim([#13, #10, ' ']);
-    end
-    else
-      Result.Content := AContent.Trim([#13, #10, ' ']);
-  end;
-
+procedure TFrameMessage.UpdateMarkdownColor;
 var
-  Parts: TList<TPart>;
-  CodePairs: Integer;
-  IsCodeParse: Boolean;
-  Buf: string;
+  TextColor: TAlphaColor;
 begin
-  try
-    if Value.IsEmpty then
-      Exit;
-    Parts := TList<TPart>.Create;
-    try
-      if Value.StartsWith('{') then
-      try
-        var JSON := TJSONObject.ParseJSONValue(Value);
-        if Assigned(JSON) then
-        try
-          var Part: TPart;
-          Part.PartType := TPartType.Code;
-          Part.Content := Value;
-          Part.Language := 'json';
-          Parts.Add(Part);
-          Exit;
-        finally
-          JSON.Free;
-        end;
-      except
-        //
-      end;
-      CodePairs := 0;
-      Buf := '';
-      IsCodeParse := False;
-      for var i := 1 to Value.Length do
-      begin
-        if Value[i] = '`' then
-        begin
-          Inc(CodePairs);
-          Buf := Buf + Value[i];
-          if CodePairs = 3 then
-          begin
-            if IsCodeParse then
-            begin
-              if not Buf.Trim([' ', '`']).IsEmpty then
-                Parts.Add(CreatePart(TPartType.Code, Buf.Trim(['`'])));
-              IsCodeParse := False;
-            end
-            else
-            begin
-              if not Buf.Trim([' ', '`']).IsEmpty then
-                Parts.Add(CreatePart(TPartType.Text, Buf.Trim([' ', '`'])));
-              IsCodeParse := True;
-            end;
-            CodePairs := 0;
-            Buf := '';
-          end;
-        end
-        else
-        begin
-          CodePairs := 0;
-          Buf := Buf + Value[i];
-        end;
-      end;
-      if IsCodeParse then
-      begin
-        if not Buf.Trim([' ', '`']).IsEmpty then
-          Parts.Add(CreatePart(TPartType.Code, Buf.Trim(['`'])));
-      end
-      else
-      begin
-        if not Buf.Trim([' ']).IsEmpty then
-          Parts.Add(CreatePart(TPartType.Text, Buf));
-      end;
-    finally
-      BuildContent(Parts);
-      Parts.Free;
-    end;
-  finally
-    UpdateContentSize;
-  end;
-end;
+  if FMarkdownViewer = nil then
+    Exit;
+  if FIsError or (FMessageRole = TMessageKind.Error) then
+    TextColor := ColorError
+  else if FMessageRole = TMessageKind.Assistant then
+    TextColor := ColorBot
+  else
+    TextColor := ColorUser;
 
-procedure TFrameMessage.CreateCodePart(Part: TPart);
-begin
-  var Frame := TFrameCode.Create(LayoutContentText);
-  Frame.Parent := LayoutContentText;
-  Frame.Fill(Part);
-  Frame.Align := TAlignLayout.None;
-  Frame.Position.Y := 10000;
-  Frame.Align := TAlignLayout.Top;
-  Frame.OnWheel := FOnTextWheel;
+  if FMarkdownViewer.Theme.TextColor <> TextColor then
+  begin
+    FMarkdownViewer.Theme.TextColor := TextColor;
+    FMarkdownViewer.Relayout;
+  end;
 end;
 
 procedure TFrameMessage.UpdateMessageRole;
@@ -544,84 +567,115 @@ begin
     RectangleBG.Fill.Color := BGColorBot
   else
     RectangleBG.Fill.Color := BGColorUser;
+  UpdateMarkdownColor;
 end;
 
-procedure TFrameMessage.CreatePartText(Part: TPart);
+procedure TFrameMessage.UpdateSvgPreviews;
+const
+  SvgPattern = '<svg(?=\s|>).*?</svg\s*>';
+var
+  Preview: TFrameSVG;
 begin
-  var Frame := TFrameText.Create(LayoutContentText);
-  Frame.Parent := LayoutContentText;
-  Frame.Fill(Part);
-  Frame.Align := TAlignLayout.None;
-  Frame.Position.Y := 10000;
-  Frame.Align := TAlignLayout.Top;
-  Frame.OnWheel := FOnTextWheel;
-  if IsError then
-    Frame.MemoText.FontColor := ColorError
-  else if FMessageRole = TMessageKind.Assistant then
-    Frame.MemoText.FontColor := ColorBot
-  else
-    Frame.MemoText.FontColor := ColorUser;
-end;
-
-procedure TFrameMessage.BuildContent(Parts: TList<TPart>);
-begin
-  LayoutContentText.BeginUpdate;
+  LayoutSvgPreviews.BeginUpdate;
   try
-    FlowLayoutImages.Parent := nil;
-    LayoutFunc.Parent := nil;
-    while LayoutContentText.ControlsCount > 0 do
-      LayoutContentText.Controls[0].Free;
-    FlowLayoutImages.Parent := LayoutContentText;
-    LayoutFunc.Parent := LayoutContentText;
-    for var Part in Parts do
+    while LayoutSvgPreviews.ControlsCount > 0 do
     begin
-      //SVG check
-      var PosS := Part.Content.IndexOf('<svg');
-      if PosS >= 0 then
-      begin
-        var PosE := Part.Content.IndexOf('</svg>');
-        if PosE >= 0 then
-        begin
-          var SvgText := Part.Content.Substring(PosS, PosE - PosS + 6);
-          if not SvgText.IsEmpty then
-          try
-            var Frame := TFrameSVG.Create(LayoutContentText, SvgText);
-            Frame.Parent := LayoutContentText;
-            Frame.Align := TAlignLayout.None;
-            Frame.Position.Y := 10000;
-            Frame.Align := TAlignLayout.Top;
-          except
-            // not insert
-          end;
-        end;
-      end;
-
-      // Code
-      if Part.PartType = TPartType.Code then
-      begin
-        CreateCodePart(Part);
-        Continue;
-      end;
-
-      // Text
-      if Part.PartType = TPartType.Text then
-      begin
-        CreatePartText(Part);
-        Continue;
-      end;
+      Preview := TFrameSVG(LayoutSvgPreviews.Controls[0]);
+      if (Root <> nil) and (Root.Captured <> nil) and
+        Preview.IsChild(Root.Captured.GetObject) then
+        Root.Captured := nil;
+      Preview.Release;
     end;
+
+    var Height := 0.0;
+    for var Match in TRegEx.Matches(FText, SvgPattern, [roIgnoreCase, roSingleLine]) do
+    begin
+      Preview := TFrameSVG.Create(LayoutSvgPreviews, Match.Value);
+      Preview.HitTest := False;
+      Preview.Position.Y := Height;
+      Preview.Parent := LayoutSvgPreviews;
+      Preview.Align := TAlignLayout.Top;
+      Height := Height + Preview.Height;
+    end;
+    LayoutSvgPreviews.Height := Height;
+    LayoutSvgPreviews.Visible := Height > 0;
   finally
-    LayoutContentText.EndUpdate;
+    LayoutSvgPreviews.EndUpdate;
+  end;
+end;
+
+function MessageMarkdown(const Value: string): string;
+begin
+  Result := Value;
+  var Candidate := Value.Trim;
+  if not (Candidate.StartsWith('{') or Candidate.StartsWith('[')) then
+    Exit;
+
+  var Json := TJSONObject.ParseJSONValue(Candidate);
+  try
+    if (Json is TJSONObject) or (Json is TJSONArray) then
+      Result := '~~~json' + sLineBreak + Candidate + sLineBreak + '~~~';
+  finally
+    Json.Free;
   end;
 end;
 
 procedure TFrameMessage.SetText(const Value: string);
 begin
-  FText := Value.Trim([' ', #13, #10]);
-  MenuItemEdit.Enabled := not FText.IsEmpty;
-  ButtonEditCompact.Enabled := not FText.IsEmpty;
+  if FText = Value then
+    Exit;
+  FText := Value;
+  RenderText;
+end;
+
+procedure TFrameMessage.AppendStreamText(const Delta: string);
+begin
+  MenuItemDelete.Enabled := False;
+  ButtonDeleteCompact.Enabled := False;
+  LayoutMarkdown.Visible := True;
+  FText := FText + Delta;
+  // The chat timer has already batched the input. Lay out the message
+  // before painting so a hidden or zero-height viewport can grow.
+  FMarkdownViewer.Text := FText;
+  UpdateContentSize;
+end;
+
+procedure TFrameMessage.FinishStreamText(const Value: string);
+begin
+  FText := Value;
+  RenderText;
+  MenuItemDelete.Enabled := True;
+  ButtonDeleteCompact.Enabled := True;
+end;
+
+procedure TFrameMessage.SetAttachmentNames(const Value: TArray<string>);
+begin
+  if (Length(FAttachmentNames) = 0) and (Length(Value) = 0) then
+    Exit;
+  FAttachmentNames := Value;
+  RenderText;
+end;
+
+procedure TFrameMessage.RenderText;
+begin
+  MenuItemEdit.Enabled := not FText.Trim.IsEmpty;
+  ButtonEditCompact.Enabled := MenuItemEdit.Enabled;
+  var Markdown := MessageMarkdown(FText);
+  for var Name in FAttachmentNames do
+  begin
+    var SingleLineName := Name.Replace(#13, ' ').Replace(#10, ' ');
+    var Fence: string := '`';
+    while SingleLineName.Contains(Fence) do
+      Fence := Fence + '`';
+    if not Markdown.IsEmpty then
+      Markdown := Markdown + sLineBreak + sLineBreak;
+    Markdown := Markdown + 'File: ' + Fence + ' ' + SingleLineName + ' ' + Fence;
+  end;
+  LayoutMarkdown.Visible := MenuItemEdit.Enabled or (Length(FAttachmentNames) > 0);
+  FMarkdownViewer.Text := Markdown;
+  UpdateSvgPreviews;
   UpdateMode;
-  ParseText(FText);
+  UpdateContentSize;
 end;
 
 end.

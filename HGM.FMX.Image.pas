@@ -11,7 +11,7 @@ type
   TCallbackObject = record
     Owner: TComponent;
     Bitmap: TBitmap;
-    Url: string;
+    RequestId: TGUID;
     Task: ITask;
     OnDone: TProc<Boolean>;
     procedure Done(const Success: Boolean);
@@ -30,14 +30,14 @@ type
       FClient: THTTPClient;
       FCachePath: string;
     class procedure AddCallback(Callback: TCallbackObject);
-    class procedure Ready(const Url: string; Stream: TStream);
+    class procedure Ready(const RequestId: TGUID; Stream: TStream);
     class function Get(const URL: string): TMemoryStream; static;
     class function GetClient: THTTPClient; static;
     class procedure SetCachePath(const Value: string); static;
   public
     class procedure RemoveCallback(const AOwner: TComponent);
     procedure LoadFromUrl(const Url: string; UseCache: Boolean = True);
-    procedure LoadFromUrlAsync(AOwner: TComponent; const Url: string; Cache: Boolean = True; OnDone: TProc<Boolean> = nil; SyncAssign: Boolean = True); overload;
+    procedure LoadFromUrlAsync(AOwner: TComponent; const Url: string; Cache: Boolean = True; OnDone: TProc<Boolean> = nil; SyncAssign: Boolean = True; CacheOnly: Boolean = False); overload;
     procedure LoadFromResource(ResName: string); overload;
     class function UrlToCacheName(const Url: string): string;
     procedure LoadFromResource(Instanse: NativeUInt; ResName: string); overload;
@@ -54,7 +54,24 @@ type
 implementation
 
 uses
-  FMX.Surfaces, FMX.Types, FMX.Consts, System.Hash, System.IOUtils;
+  FMX.Surfaces, FMX.Types, FMX.Consts, System.Hash, System.IOUtils,
+  System.Net.URLClient;
+
+const
+  MaxImageBytes = 16 * 1024 * 1024;
+
+type
+  TBoundedImageStream = class(TMemoryStream)
+  public
+    function Write(const Buffer; Count: Longint): Longint; override;
+  end;
+
+function TBoundedImageStream.Write(const Buffer; Count: Longint): Longint;
+begin
+  if (Count < 0) or (Position > MaxImageBytes - Int64(Count)) then
+    raise EStreamError.Create('Image response exceeded the download size limit');
+  Result := inherited Write(Buffer, Count);
+end;
 
 { TBitmapHelper }
 
@@ -107,10 +124,13 @@ end;
 
 class function TBitmapHelper.Get(const URL: string): TMemoryStream;
 begin
-  if URL.IsEmpty then
-    raise Exception.Create('Empty URL');
-  Result := TMemoryStream.Create;
+  Result := nil;
   try
+    var Address := TURI.Create(URL);
+    if not SameText(Address.Scheme, 'https') or Address.Host.IsEmpty or
+      ((Address.Port > 0) and (Address.Port <> 443)) then
+      Exit;
+    Result := TBoundedImageStream.Create;
     if (GetClient.Get(URL, Result).StatusCode = 200) and (Result.Size > 0) then
       Result.Position := 0
     else
@@ -129,7 +149,9 @@ begin
   if not Assigned(FClient) then
   begin
     FClient := THTTPClient.Create;
-    FClient.HandleRedirects := True;
+    FClient.HandleRedirects := False;
+    FClient.ConnectionTimeout := 15000;
+    FClient.ResponseTimeout := 30000;
   end;
   Result := FClient;
 end;
@@ -141,9 +163,17 @@ begin
   var FileName := TPath.Combine(FCachePath, UrlToCacheName(Url));
   if TFile.Exists(FileName) then
   try
-    Stream := TMemoryStream.Create;
-    Stream.LoadFromFile(FileName);
-    Result := True;
+    var FileStream := TFileStream.Create(FileName, fmOpenRead or fmShareDenyWrite);
+    try
+      if FileStream.Size > MaxImageBytes then
+        Exit;
+      Stream := TBoundedImageStream.Create;
+      Stream.CopyFrom(FileStream, 0);
+      Stream.Position := 0;
+      Result := True;
+    finally
+      FileStream.Free;
+    end;
   except
     Stream.Free;
     Stream := nil;
@@ -166,21 +196,22 @@ begin
   end;
 end;
 
-procedure TBitmapHelper.LoadFromUrlAsync(AOwner: TComponent; const Url: string; Cache: Boolean; OnDone: TProc<Boolean>; SyncAssign: Boolean);
+procedure TBitmapHelper.LoadFromUrlAsync(AOwner: TComponent; const Url: string; Cache: Boolean; OnDone: TProc<Boolean>; SyncAssign: Boolean; CacheOnly: Boolean);
 begin
   if AOwner = nil then
     raise Exception.Create('You must specify an owner (responsible) who will ensure that the Bitmap is not destroyed before the owner');
   var Callback: TCallbackObject;
   Callback.Owner := AOwner;
   Callback.Bitmap := Self;
-  Callback.Url := Url;
+  var RequestId := TGUID.NewGuid;
+  Callback.RequestId := RequestId;
   Callback.OnDone := OnDone;
-  Callback.Task := TTask.Run(
+  Callback.Task := TTask.Create(
     procedure
     begin
       try
         var Mem: TMemoryStream;
-        if not FindCached(Url, Mem) then
+        if not FindCached(Url, Mem) and not CacheOnly then
         begin
           Mem := Get(Url);
           if Cache and Assigned(Mem) then
@@ -190,25 +221,26 @@ begin
           TThread.ForceQueue(nil,
             procedure
             begin
-              Ready(Url, Mem);
+              Ready(RequestId, Mem);
             end)
         else
-          Ready(Url, Mem);
+          Ready(RequestId, Mem);
       except
         if SyncAssign then
           TThread.ForceQueue(nil,
             procedure
             begin
-              Ready(Url, nil);
+              Ready(RequestId, nil);
             end)
         else
-          Ready(Url, nil);
+          Ready(RequestId, nil);
       end;
     end, Pool);
   AddCallback(Callback);
+  Callback.Task.Start;
 end;
 
-class procedure TBitmapHelper.Ready(const Url: string; Stream: TStream);
+class procedure TBitmapHelper.Ready(const RequestId: TGUID; Stream: TStream);
 begin
   try
     var List := FCallbackList.LockList;
@@ -216,7 +248,7 @@ begin
       for var i := List.Count - 1 downto 0 do
       begin
         var Item := List[i];
-        if Item.Url <> Url then
+        if not IsEqualGUID(Item.RequestId, RequestId) then
           Continue;
         var Success: Boolean := False;
         try

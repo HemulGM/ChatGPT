@@ -54,9 +54,12 @@ uses
   {$IF DEFINED(IOS) OR DEFINED(IOS64)}
   MacApi.Helpers, iOSApi.Foundation, FMX.Helpers.iOS,
   {$ENDIF}
-  {$IFDEF POSIX}
+  {$IFDEF LINUX}
   Posix.Stdlib,
-  {$ENDIF POSIX}
+  {$ENDIF}
+  {$IF Defined(MACOS) and not Defined(IOS)}
+  Macapi.AppKit, Macapi.Helpers,
+  {$ENDIF}
   {$IFDEF MSWINDOWS}
   ShellAPI, DarkModeApi.FMX, FMX.Platform.Win,
   {$ENDIF}
@@ -64,16 +67,17 @@ uses
 
 procedure OpenUrl(const URL: string);
 begin
-  {$IFDEF ANDROID}
+  {$IF Defined(ANDROID)}
   TAndroidHelper.Context.startActivity(TJIntent.JavaClass.init(TJIntent.JavaClass.ACTION_VIEW, StrToJURI(URL)));
-  {$ENDIF}
-  {$IF DEFINED(IOS) OR DEFINED(IOS64)}
+  {$ELSEIF Defined(IOS) or Defined(IOS64)}
   SharedApplication.OpenURL(StrToNSUrl(URL));
-  {$ENDIF}
-  {$IFDEF POSIX}
-  _system(PAnsiChar('open ' + AnsiString(URL)));
-  {$ENDIF POSIX}
-  {$IFDEF MSWINDOWS}
+  {$ELSEIF Defined(MACOS)}
+  TNSWorkspace.Wrap(TNSWorkspace.OCClass.sharedWorkspace).openURL(StrToNSUrl(URL));
+  {$ELSEIF Defined(LINUX)}
+  // Keep the URL a single shell argument, including any apostrophes.
+  var QuotedURL := #39 + URL.Replace(#39, #39#34#39#34#39) + #39;
+  _system(PAnsiChar(UTF8String('xdg-open ' + QuotedURL)));
+  {$ELSEIF Defined(MSWINDOWS)}
   ShellExecute(0, 'open', PChar(URL), nil, nil, 1);
   {$ENDIF}
 end;

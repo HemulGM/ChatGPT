@@ -6,7 +6,7 @@ uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.Variants,
   FMX.Types, FMX.Graphics, FMX.Controls, FMX.Forms, FMX.Dialogs, FMX.StdCtrls,
   ChatGPT.Overlay, FMX.Objects, FMX.Edit, FMX.Controls.Presentation, FMX.Layouts,
-  ChatGPT.Classes, FMX.ComboEdit;
+  ChatGPT.Classes, FMX.ComboEdit, OpenAI, OpenAI.API;
 
 type
   TFrameChatSettings = class(TFrameOveraly)
@@ -16,7 +16,10 @@ type
     ButtonCancel: TButton;
     ButtonOk: TButton;
     VertScrollBox: TVertScrollBox;
+    LayoutModel: TLayout;
     ComboEditModel: TComboEdit;
+    ButtonRefreshModels: TButton;
+    PathRefreshModels: TPath;
     EditMaxTokens: TEdit;
     ClearEditButton3: TClearEditButton;
     Path2: TPath;
@@ -67,16 +70,21 @@ type
     procedure TrackBarPPTracking(Sender: TObject);
     procedure TrackBarFPTracking(Sender: TObject);
     procedure TrackBarTopPTracking(Sender: TObject);
-    procedure ComboEditModelMouseWheel(Sender: TObject; Shift: TShiftState;
-      WheelDelta: Integer; var Handled: Boolean);
+    procedure ButtonRefreshModelsClick(Sender: TObject);
+    procedure ComboEditModelMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
   private
     FProcCallback: TProc<TFrameChatSettings, Boolean>;
-    FLayoutClientWidth: Single;
-    FLayoutClientHeight: Single;
+    FLayoutClientWidth, FLayoutClientHeight: Single;
+    FModelConnection: IOpenAI;
+    FModelRequest: IRequestCancellation;
+    procedure StopModelLookup;
   protected
     procedure SetMode(const Value: TWindowMode); override;
   public
     constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
+    procedure Release; override;
+    procedure ConfigureModelLookup(const Connection: IOpenAI);
     procedure Cancel; override;
     class procedure Execute(AParent: TControl; ProcSet: TProc<TFrameChatSettings>; ProcExecuted: TProc<TFrameChatSettings, Boolean>);
   end;
@@ -100,8 +108,7 @@ begin
   Release;
 end;
 
-procedure TFrameChatSettings.ComboEditModelMouseWheel(Sender: TObject;
-  Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
+procedure TFrameChatSettings.ComboEditModelMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
 begin
   Handled := True;
   VertScrollBox.AniCalculations.MouseWheel(0, -WheelDelta);
@@ -128,9 +135,46 @@ begin
   //VertScrollBox.AniCalculations.Interval := 1;
   VertScrollBox.AniCalculations.Averaging := True;
   VertScrollBox.ViewportPosition := TPoint.Zero;
-  ComboEditModel.Items.Clear;
-  ComboEditModel.Items.AddStrings(ActualModels);
+  ApplyChatModels(ComboEditModel, PublicChatModels);
+  Label8.Text := 'Model (public catalog)';
   Name := '';
+end;
+
+procedure TFrameChatSettings.ConfigureModelLookup(const Connection: IOpenAI);
+begin
+  StopModelLookup;
+  var HasToken := (Connection <> nil) and not Connection.Token.Trim.IsEmpty;
+  if HasToken then
+    FModelConnection := SnapshotOpenAI(Connection);
+  ComboEditModel.Enabled := True;
+  ButtonRefreshModels.Enabled := HasToken;
+  ShowCachedChatModels(ComboEditModel, Label8, FModelConnection);
+end;
+
+procedure TFrameChatSettings.ButtonRefreshModelsClick(Sender: TObject);
+begin
+  if ButtonRefreshModels.Enabled then
+    FModelRequest := RefreshChatModels(ComboEditModel, Label8, ButtonRefreshModels, SnapshotOpenAI(FModelConnection));
+end;
+
+procedure TFrameChatSettings.StopModelLookup;
+begin
+  if FModelRequest <> nil then
+    FModelRequest.Cancel;
+  FModelRequest := nil;
+  FModelConnection := nil;
+end;
+
+destructor TFrameChatSettings.Destroy;
+begin
+  StopModelLookup;
+  inherited;
+end;
+
+procedure TFrameChatSettings.Release;
+begin
+  StopModelLookup;
+  inherited;
 end;
 
 class procedure TFrameChatSettings.Execute(AParent: TControl; ProcSet: TProc<TFrameChatSettings>; ProcExecuted: TProc<TFrameChatSettings, Boolean>);

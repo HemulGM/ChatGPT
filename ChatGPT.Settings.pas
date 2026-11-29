@@ -7,7 +7,7 @@ uses
   FMX.Types, FMX.Graphics, FMX.Controls, FMX.Forms, FMX.Dialogs, FMX.StdCtrls,
   ChatGPT.Overlay, FMX.Edit, FMX.Objects, FMX.Layouts, ChatGPT.Classes,
   FMX.ComboEdit, FMX.ListBox, FMX.Controls.Presentation, FMX.ComboEdit.Style,
-  FMX.Memo.Types, FMX.ScrollBox, FMX.Memo;
+  FMX.Memo.Types, FMX.ScrollBox, FMX.Memo, OpenAI, OpenAI.API;
 
 
 {$IF DEFINED(ANDROID) OR DEFINED(IOS) OR DEFINED(IOS64)}
@@ -46,7 +46,10 @@ type
     ButtonGetToken: TButton;
     VertScrollBoxContent: TVertScrollBox;
     Label8: TLabel;
+    LayoutModel: TLayout;
     ComboEditModel: TComboEdit;
+    ButtonRefreshModels: TButton;
+    PathRefreshModels: TPath;
     Label9: TLabel;
     EditMaxTokens: TEdit;
     ClearEditButton3: TClearEditButton;
@@ -133,6 +136,7 @@ type
     Label40: TLabel;
     ALLine1: TLine;
     ALLine2: TLine;
+    TimerModelRefresh: TTimer;
     procedure TrackBarTempTracking(Sender: TObject);
     procedure ButtonCancelClick(Sender: TObject);
     procedure ButtonOkClick(Sender: TObject);
@@ -143,14 +147,23 @@ type
     procedure TrackBarFPTracking(Sender: TObject);
     procedure TrackBarTopPTracking(Sender: TObject);
     procedure ButtonLoadedFunctionsClick(Sender: TObject);
+    procedure RefreshModelList(Sender: TObject);
     procedure ComboEditModelMouseWheel(Sender: TObject; Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
   private
     FProcCallback: TProc<TFrameSettings, Boolean>;
     FLayoutClientWidth, FLayoutClientHeight: Single;
+    FModelConnection: IOpenAI;
+    FModelRequest: IRequestCancellation;
+    function ModelLookupClient: IOpenAI;
+    procedure ModelConnectionChanged(Sender: TObject);
+    procedure StopModelLookup;
   protected
     procedure SetMode(const Value: TWindowMode); override;
   public
     constructor Create(AOwner: TComponent); override;
+    destructor Destroy; override;
+    procedure Release; override;
+    procedure ConfigureModelLookup(const Connection: IOpenAI);
     procedure Cancel; override;
     class procedure Execute(AParent: TControl; ProcSet: TProc<TFrameSettings>; ProcExecuted: TProc<TFrameSettings, Boolean>);
   end;
@@ -214,31 +227,99 @@ begin
   MemoCustomHeaders.Text := '';
   MemoCustomHeaders.Lines.NameValueSeparator := ':';
 
-  ComboEditModel.Items.Clear;
-  var ActualModels: TArray<string> := [];
-  SetLength(ActualModels, Length(Manager.ActualModels));
-  for var i := 0 to High(Manager.ActualModels) do
-    ActualModels[i] := Manager.ActualModels[i].Name;
-  ComboEditModel.Items.AddStrings(ActualModels);
-
-  if ComboEditModel.Presentation is TStyledComboEdit then
-  begin
-    var Style := TStyledComboEdit(ComboEditModel.Presentation);
-    for var i := 0 to Style.ListBox.Count - 1 do
-    begin
-      Style.ListBox.ListItems[i].StyleLookup := 'listboxitemstyle_model';
-      Style.ListBox.ListItems[i].StylesData['context'] := Manager.ActualModels[i].Context.ToString;
-      Style.ListBox.ListItems[i].StylesData['tokens'] := Manager.ActualModels[i].Tokens.ToString;
-      Style.ListBox.ListItems[i].StylesData['datadate'] := Manager.ActualModels[i].DataDate;
-      Style.ListBox.ListItems[i].StylesData['legacy.Visible'] := Manager.ActualModels[i].Legacy;
-    end;
-  end;
+  ApplyChatModels(ComboEditModel, PublicChatModels, True);
+  Label8.Text := 'Model (public catalog)';
 
   FLayoutClientWidth := LayoutClient.Width;
   FLayoutClientHeight := LayoutClient.Height;
   VertScrollBoxContent.AniCalculations.Animation := True;
   //VertScrollBoxContent.AniCalculations.Interval := 1;
   VertScrollBoxContent.ViewportPosition := TPoint.Zero;
+end;
+
+procedure TFrameSettings.ConfigureModelLookup(const Connection: IOpenAI);
+begin
+  FModelConnection := SnapshotOpenAI(Connection);
+  EditToken.OnChangeTracking := ModelConnectionChanged;
+  EditOrg.OnChangeTracking := ModelConnectionChanged;
+  EditBaseUrl.OnChangeTracking := ModelConnectionChanged;
+  ModelConnectionChanged(nil);
+end;
+
+function ModelBaseUrl(const Value: string): string;
+begin
+  Result := Value.Trim.TrimRight(['/']);
+  if Result.IsEmpty then
+    Result := TOpenAIAPI.URL_BASE;
+end;
+
+function TFrameSettings.ModelLookupClient: IOpenAI;
+begin
+  Result := nil;
+  if (FModelConnection = nil) or EditToken.Text.Trim.IsEmpty or
+    (ModelBaseUrl(EditBaseUrl.Text) <> ModelBaseUrl(FModelConnection.BaseUrl)) then
+    Exit;
+  Result := SnapshotOpenAI(FModelConnection);
+  Result.Token := EditToken.Text.Trim;
+  Result.Organization := EditOrg.Text;
+end;
+
+procedure TFrameSettings.ModelConnectionChanged(Sender: TObject);
+begin
+  var AutoRefresh := (Sender = EditToken) or TimerModelRefresh.Enabled;
+  TimerModelRefresh.Enabled := False;
+  if FModelRequest <> nil then
+    FModelRequest.Cancel;
+  FModelRequest := nil;
+
+  var Client := ModelLookupClient;
+  ButtonRefreshModels.Enabled := Client <> nil;
+  var HasCache := ShowCachedChatModels(ComboEditModel, Label8, Client, True);
+  if (Client = nil) and not EditToken.Text.Trim.IsEmpty then
+    Label8.Text := 'Model (save the new API address to refresh)';
+
+  AutoRefresh := AutoRefresh and (Client <> nil) and not HasCache;
+  ComboEditModel.Enabled := not AutoRefresh;
+  TimerModelRefresh.Enabled := AutoRefresh;
+end;
+
+procedure TFrameSettings.RefreshModelList(Sender: TObject);
+begin
+  TimerModelRefresh.Enabled := False;
+  if not ButtonRefreshModels.Enabled then
+    Exit;
+
+  FModelRequest := RefreshChatModels(ComboEditModel, Label8, ButtonRefreshModels, ModelLookupClient, True);
+  if FModelRequest = nil then
+    ComboEditModel.Enabled := True;
+end;
+
+procedure TFrameSettings.StopModelLookup;
+begin
+  if TimerModelRefresh <> nil then
+    TimerModelRefresh.Enabled := False;
+  if EditToken <> nil then
+    EditToken.OnChangeTracking := nil;
+  if EditOrg <> nil then
+    EditOrg.OnChangeTracking := nil;
+  if EditBaseUrl <> nil then
+    EditBaseUrl.OnChangeTracking := nil;
+  if FModelRequest <> nil then
+    FModelRequest.Cancel;
+  FModelRequest := nil;
+  FModelConnection := nil;
+end;
+
+destructor TFrameSettings.Destroy;
+begin
+  StopModelLookup;
+  inherited;
+end;
+
+procedure TFrameSettings.Release;
+begin
+  StopModelLookup;
+  inherited;
 end;
 
 class procedure TFrameSettings.Execute(AParent: TControl; ProcSet: TProc<TFrameSettings>; ProcExecuted: TProc<TFrameSettings, Boolean>);

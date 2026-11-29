@@ -22,7 +22,7 @@ object Manager: TManager
       item
         MultiResBitmap = <
           item
-            Size = 16
+            Size = 24
           end>
         IconName = 'Item 1'
         SVGText = 
@@ -179,7 +179,7 @@ object Manager: TManager
       item
         MultiResBitmap = <
           item
-            Size = 16
+            Size = 24
           end>
         IconName = 'Item 10'
         SVGText = 
@@ -202,7 +202,7 @@ object Manager: TManager
       item
         MultiResBitmap = <
           item
-            Size = 16
+            Size = 24
           end>
         IconName = 'Item 11'
         SVGText = 
@@ -254,7 +254,7 @@ object Manager: TManager
       item
         MultiResBitmap = <
           item
-            Size = 16
+            Size = 24
           end>
         IconName = 'Item 14'
         SVGText = 
@@ -277,7 +277,7 @@ object Manager: TManager
       item
         MultiResBitmap = <
           item
-            Size = 16
+            Size = 24
           end>
         IconName = 'Item 15'
         SVGText = 
@@ -333,7 +333,7 @@ object Manager: TManager
       item
         MultiResBitmap = <
           item
-            Size = 16
+            Size = 24
           end>
         IconName = 'Item 18'
         SVGText = 
@@ -356,6 +356,8 @@ object Manager: TManager
         Layers = <
           item
             Name = 'Item 1'
+            SourceRect.Right = 24.000000000000000000
+            SourceRect.Bottom = 24.000000000000000000
           end>
       end
       item
@@ -410,12 +412,16 @@ object Manager: TManager
         Layers = <
           item
             Name = 'Item 10'
+            SourceRect.Right = 24.000000000000000000
+            SourceRect.Bottom = 24.000000000000000000
           end>
       end
       item
         Layers = <
           item
             Name = 'Item 11'
+            SourceRect.Right = 24.000000000000000000
+            SourceRect.Bottom = 24.000000000000000000
           end>
       end
       item
@@ -438,12 +444,16 @@ object Manager: TManager
         Layers = <
           item
             Name = 'Item 14'
+            SourceRect.Right = 24.000000000000000000
+            SourceRect.Bottom = 24.000000000000000000
           end>
       end
       item
         Layers = <
           item
             Name = 'Item 15'
+            SourceRect.Right = 24.000000000000000000
+            SourceRect.Bottom = 24.000000000000000000
           end>
       end
       item
@@ -466,6 +476,8 @@ object Manager: TManager
         Layers = <
           item
             Name = 'Item 18'
+            SourceRect.Right = 24.000000000000000000
+            SourceRect.Bottom = 24.000000000000000000
           end>
       end>
     Size = 24

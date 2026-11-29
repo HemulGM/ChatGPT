@@ -22,9 +22,11 @@ type
   private
     FImage: string;
     FIsLoaded: Boolean;
+    FAllowDownload: Boolean;
     procedure SetImage(const Value: string);
   public
     property Image: string read FImage write SetImage;
+    property AllowDownload: Boolean read FAllowDownload write FAllowDownload;
     constructor Create(AOwner: TComponent); override;
   end;
 
@@ -92,7 +94,7 @@ begin
         end
         else
           LabelError.Visible := True;
-      end);
+      end, True, not FAllowDownload);
   end;
 end;
 
